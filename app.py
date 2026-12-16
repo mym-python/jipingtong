@@ -1195,7 +1195,11 @@ def render_work_panel(tid, task):
         st.divider()
         ui.section("逐份评价", "AI 评分后由教师确认")
         for s in submissions:
-            with st.expander(f"📄 {s['student_name']} - {s['file_name']}（{s['submitted_at'][:16]}）"):
+            _evals = db.get_evaluations_by_submission(s["id"])
+            _overall = evaluation.get_submission_overall(s["id"]) if _evals else None
+            _status = f"已评分 {_overall['overall_score']} 分" if _overall else "尚未评分"
+            with st.expander(f"📄 {s['student_name']} - {s['file_name']} · {_status}"
+                             f"（{s['submitted_at'][:16]}）"):
                 # 显示作品内容
                 content_text = s.get("content_text", "")
                 work_files = db.get_submission_files(s["id"])
@@ -1214,13 +1218,36 @@ def render_work_panel(tid, task):
                 rubric = db.get_rubric_by_task(tid)
                 dims = db.get_dimensions(rubric["id"]) if rubric else []
 
+                # 上一次 AI 评分结果（重跑后仍可见）
+                ai_result = st.session_state.pop(f"ai_result_{s['id']}", None)
+                if ai_result:
+                    failed = [r for r in ai_result if str(r["comment"]).startswith("[AI")]
+                    if len(failed) == len(ai_result):
+                        st.warning(f"AI 评分失败：{failed[0]['comment']}")
+                    else:
+                        st.success(f"AI 评分完成，共 {len(ai_result)} 个技能点")
+                    st.dataframe(pd.DataFrame([{
+                        "技能点": r["skill_name"], "得分": r["score"], "评语": r["comment"],
+                    } for r in ai_result]), use_container_width=True, hide_index=True)
+
+                if _evals:
+                    with st.expander(f"当前评分结果（{len(_evals)} 个技能点，"
+                                     f"综合 {_overall['overall_score']} 分）", expanded=False):
+                        st.dataframe(pd.DataFrame([{
+                            "技能点": e["skill_name"], "得分": e["score"],
+                            "来源": "AI" if e["evaluator"] == "ai" else "教师",
+                            "评语": e["comment"],
+                        } for e in _evals]), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("尚未评分：点击「AI 自动评分」，或手动给分后保存。")
+
                 col1, col2 = st.columns(2)
                 with col1:
                     if st.button("🤖 AI 自动评分", key=f"ai_grade_{s['id']}"):
-                        with st.spinner("AI 正在评分，请稍候..."):
+                        with st.spinner("AI 正在评分，请稍候（按维度逐项评分需要一些时间）..."):
                             results = evaluation.run_ai_grading(s["id"])
                         if results:
-                            st.success(f"AI 评分完成，共 {len(results)} 个技能点")
+                            st.session_state[f"ai_result_{s['id']}"] = results
                             st.rerun()
                         else:
                             st.warning("该任务未关联技能点或评分维度，无法评分")
@@ -1231,8 +1258,7 @@ def render_work_panel(tid, task):
 
                 # 评分编辑区
                 st.markdown("**评分与评语**")
-                existing_evals = db.get_evaluations_by_submission(s["id"])
-                eval_map = {e["skill_id"]: e for e in existing_evals}
+                eval_map = {e["skill_id"]: e for e in _evals}
 
                 if dims:
                     dim_eval_map = {d["dimension_id"]: d for d in db.get_dimension_scores(s["id"])}
@@ -1304,7 +1330,7 @@ def render_work_panel(tid, task):
                             st.rerun()
 
                 # 综合结果
-                if existing_evals:
+                if _evals:
                     overall = evaluation.get_submission_overall(s["id"])
                     st.info(f"**综合得分：{overall['overall_score']} 分**")
                     with st.expander("AI 掌握度分析", expanded=False):
