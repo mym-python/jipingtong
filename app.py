@@ -71,6 +71,34 @@ def logout():
     st.rerun()
 
 
+def file_mime(name):
+    """按扩展名推断下载 MIME，未知类型按二进制流处理"""
+    ext = os.path.splitext(name or "")[1].lower()
+    return {
+        ".py": "text/x-python",
+        ".txt": "text/plain",
+        ".md": "text/markdown",
+        ".csv": "text/csv",
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls": "application/vnd.ms-excel",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt": "application/vnd.ms-powerpoint",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".zip": "application/zip",
+    }.get(ext, "application/octet-stream")
+
+
+# 任务附件允许的格式：Word、Excel、PPT、PDF、图片与文本
+TASK_FILE_TYPES = ["doc", "docx", "xls", "xlsx", "ppt", "pptx",
+                   "pdf", "png", "jpg", "jpeg", "gif", "txt", "md", "zip"]
+
+
 def render_sidebar(user):
     """侧边栏导航：品牌 + 用户卡 + 菜单"""
     with st.sidebar:
@@ -665,6 +693,8 @@ def render_teacher_tasks():
                 st.write(f"**说明**：{t['description']}")
                 st.write(f"**所属课程**：{t.get('course_name') or '未归属课程'}")
                 st.write(f"**评价模式**：{t['eval_mode']}")
+                if t.get("rubric_name"):
+                    st.write(f"**评分标准**：{t['rubric_name']}")
                 st.write(f"**发布范围**：{task_range_text(t)}")
                 st.write(f"**完成情况**：已完成 {done} 人 / 应完成 {total} 人（{rate}）")
                 skills = db.get_task_skills(t["id"])
@@ -701,12 +731,15 @@ def render_teacher_task_detail():
 
     ui.page_header("任务详情", task["title"], "📝")
 
+    flash = st.session_state.pop("task_detail_flash", None)
+    if flash:
+        st.success(flash)
+
     st.write(f"**任务说明**：{task['description']}")
     st.markdown(f"**截止日期**：{task['deadline']}　　**评价模式**：{ui.mode_chip(task['eval_mode'])}",
                 unsafe_allow_html=True)
 
     courses = db.get_courses()
-    task_skills = db.get_task_skills(tid)
     course = next((c for c in courses if c["id"] == task.get("course_id")), None)
     st.write(f"**所属课程**：{course['name'] if course else '未设置'}")
 
@@ -722,6 +755,43 @@ def render_teacher_task_detail():
                     st.rerun()
                 else:
                     st.error("请先在「技能库」创建课程")
+
+    # ---------- 任务附件 ----------
+    st.divider()
+    ui.section("任务附件", "上传 Word、Excel、PPT、PDF、图片等辅助材料，学生在任务页可直接下载")
+    attachs = db.get_task_files(tid)
+    if attachs:
+        for f in attachs:
+            fc1, fc2, fc3 = st.columns([5.2, 1, 1])
+            kb = max(1, round((f["size"] or 0) / 1024))
+            fc1.markdown(
+                f"📎 **{f['file_name']}**（{kb} KB · {(f['uploaded_at'] or '')[:16].replace('T', ' ')}）")
+            blob = db.get_task_file(f["id"])
+            if blob:
+                fc2.download_button(
+                    "下载", blob["data"], file_name=f["file_name"],
+                    mime=f["mime"] or file_mime(f["file_name"]), key=f"tf_dl_{f['id']}",
+                )
+            if fc3.button("删除", key=f"tf_del_{f['id']}"):
+                db.delete_task_file(f["id"])
+                st.session_state["task_detail_flash"] = f"已删除附件「{f['file_name']}」"
+                st.rerun()
+    else:
+        st.caption("暂无附件。可上传任务说明、评分细则、样例作品等文件。")
+
+    with st.form(f"upload_task_files_{tid}", clear_on_submit=True):
+        ups = st.file_uploader(
+            "选择附件（可多选，单个文件建议不超过 20MB）",
+            type=TASK_FILE_TYPES, accept_multiple_files=True, key=f"tf_up_{tid}",
+        )
+        if st.form_submit_button("上传附件"):
+            if not ups:
+                st.warning("请先选择文件")
+            else:
+                for f in ups:
+                    db.add_task_file(tid, f.name, f.getvalue(), f.type or file_mime(f.name))
+                st.session_state["task_detail_flash"] = f"已上传 {len(ups)} 个附件"
+                st.rerun()
 
     if task["eval_mode"] == EVAL_MODE_COMBINED:
         weight = st.number_input(
@@ -902,62 +972,118 @@ def render_teacher_task_detail():
                 st.caption("尚未发起督促。")
 
     st.divider()
-    ui.section("关联技能点", "任务->技能点->评价标准，形成可记录的成长链条")
+    ui.section("评分标准", "按任务建立一份评分标准，再逐条关联技能点；标准可手动编辑或用 AI 生成")
 
-    # 添加技能点：只能从任务所属课程的技能库中选择，且不重复关联
     if not course:
-        st.info("请先设置任务所属课程，再关联技能点。")
+        st.info("请先设置任务所属课程，再建立评分标准。")
     else:
         course_skills = db.get_skills(course["id"])
-        linked = {ts["skill_id"] for ts in task_skills}
-        available = [s for s in course_skills if s["id"] not in linked]
-        if available:
-            with st.form("add_task_skill"):
-                skill_options = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
-                                 for s in available}
-                selected = st.selectbox("选择技能点", list(skill_options.keys()))
-                weight = st.number_input("权重", min_value=0.1, max_value=10.0, value=1.0, step=0.1)
-                if st.form_submit_button("关联到此任务"):
-                    db.add_task_skill(tid, skill_options[selected], "", weight)
-                    st.success("已关联技能点")
-                    st.rerun()
-        elif course_skills:
-            st.success(f"「{course['name']}」技能库中的技能点已全部关联")
-        else:
-            st.warning(f"「{course['name']}」下暂无技能点，请先到「技能库」添加")
+        rubric = db.get_rubric_by_task(tid)
+        if not rubric and task.get("rubric_id"):
+            rubric = db.get_rubric(task["rubric_id"])
 
-    st.divider()
-    # 已关联技能点 & AI生成评价标准
-    if task_skills:
-        ui.section("评价标准设置", "AI 生成后可手动修改")
-        ai_status = "🟢 AI已配置" if ai_service.is_ai_available() else "🔴 AI未配置（将使用默认模板）"
-        st.caption(ai_status)
-
-        for ts in task_skills:
-            with st.expander(f"🎯 {ts['skill_name']}（权重：{ts['weight']}）", expanded=True):
-                st.write(f"**技能描述**：{ts['skill_desc']}")
-                criteria = st.text_area(
-                    "评价标准（可手动编辑或用AI生成）",
-                    value=ts["criteria"],
-                    height=200,
-                    key=f"criteria_{ts['id']}",
-                )
-                c1, c2 = st.columns(2)
-                with c1:
-                    if st.button("🤖 AI 生成评价标准", key=f"ai_{ts['id']}"):
-                        with st.spinner("AI 正在生成评价标准..."):
-                            new_criteria = ai_service.generate_criteria(
-                                ts["skill_name"], ts["skill_desc"], task["title"], task["description"]
-                            )
-                        db.update_task_skill_criteria(ts["id"], new_criteria)
-                        st.success("AI 评价标准已生成")
+        if not rubric:
+            st.info("本任务尚未建立评分标准。评分标准用于逐条关联技能点，并作为 AI 评分的依据。")
+            with st.form(f"create_task_rubric_{tid}"):
+                r_name = st.text_input("评分标准名称", value=f"{task['title']}评分标准")
+                r_desc = st.text_area("标准说明（可选）", height=70)
+                if st.form_submit_button("创建评分标准", type="primary"):
+                    if not r_name.strip():
+                        st.error("请填写评分标准名称")
+                    else:
+                        rid = db.create_rubric(course["id"], r_name, r_desc,
+                                               st.session_state.user["id"], task_id=tid)
+                        db.apply_rubric_to_task(tid, rid)
+                        st.session_state["task_detail_flash"] = (
+                            f"已为本任务创建评分标准「{r_name.strip()}」，请继续关联技能点")
                         st.rerun()
-                with c2:
-                    if st.button("💾 保存修改", key=f"save_{ts['id']}"):
-                        db.update_task_skill_criteria(ts["id"], criteria)
-                        st.success("评价标准已保存")
-    else:
-        st.info("请先关联技能点")
+        else:
+            st.markdown(f"**当前标准：{rubric['name']}**")
+            if rubric["description"]:
+                st.caption(rubric["description"])
+            st.caption("🟢 AI 已配置，可生成评价标准" if ai_service.is_ai_available()
+                       else "🔴 AI 未配置，生成时将使用默认模板")
+
+            items = db.get_rubric_items(rubric["id"])
+            if items:
+                st.dataframe(pd.DataFrame([{
+                    "技能点": it["skill_name"],
+                    "分类": it["skill_category"] or "未分类",
+                    "权重": it["weight"],
+                    "标准字数": len(it["criteria"] or ""),
+                } for it in items]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("尚未关联技能点。")
+
+            # 逐条关联技能点（一个或多个）
+            linked = {it["skill_id"] for it in items}
+            available = [s for s in course_skills if s["id"] not in linked]
+            if available:
+                with st.form(f"rubric_add_item_{tid}"):
+                    opts = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
+                            for s in available}
+                    picked = st.selectbox("关联技能点", list(opts.keys()))
+                    crit = st.text_area("评价标准（可留空，保存后用 AI 生成）", height=140)
+                    weight = st.number_input("权重", min_value=0.1, max_value=10.0,
+                                             value=1.0, step=0.1)
+                    if st.form_submit_button("添加技能点"):
+                        db.add_rubric_item(rubric["id"], opts[picked], crit.strip(), weight)
+                        db.apply_rubric_to_task(tid, rubric["id"])
+                        st.session_state["task_detail_flash"] = (
+                            f"已关联技能点「{picked.split('（')[0]}」")
+                        st.rerun()
+            elif course_skills:
+                st.success("该课程的技能点已全部关联到本任务")
+            else:
+                st.warning("该课程暂无技能点，请先到「技能库」添加")
+
+            # 编辑某一条标准的文本与权重
+            if items:
+                st.markdown("**编辑评价标准**")
+                edit_opts = {it["skill_name"]: it for it in items}
+                sel_name = st.selectbox("选择技能点", list(edit_opts.keys()),
+                                        key=f"rubric_edit_{tid}")
+                it = edit_opts[sel_name]
+                crit_val = st.text_area("评价标准（可手动修改或 AI 生成）",
+                                        value=it["criteria"], height=200,
+                                        key=f"rubric_crit_{it['id']}")
+                w_val = st.number_input("权重", min_value=0.1, max_value=10.0,
+                                        value=float(it["weight"]), step=0.1,
+                                        key=f"rubric_w_{it['id']}")
+                e1, e2, e3 = st.columns(3)
+                with e1:
+                    if st.button("💾 保存修改", key=f"rubric_save_{it['id']}"):
+                        db.update_rubric_item(it["id"], crit_val, w_val)
+                        db.apply_rubric_to_task(tid, rubric["id"])
+                        st.session_state["task_detail_flash"] = (
+                            f"「{it['skill_name']}」的评价标准已保存")
+                        st.rerun()
+                with e2:
+                    if st.button("🤖 AI 生成", key=f"rubric_ai_{it['id']}"):
+                        with st.spinner("AI 正在生成评价标准..."):
+                            new_crit = ai_service.generate_criteria(
+                                it["skill_name"], it["skill_desc"] or "",
+                                task["title"], task["description"],
+                            )
+                        db.update_rubric_item(it["id"], new_crit, w_val)
+                        db.apply_rubric_to_task(tid, rubric["id"])
+                        st.session_state["task_detail_flash"] = (
+                            f"「{it['skill_name']}」的评价标准已生成")
+                        st.rerun()
+                with e3:
+                    if st.button("🗑️ 移除", key=f"rubric_del_{it['id']}"):
+                        db.delete_rubric_item(it["id"])
+                        db.remove_task_skill(tid, it["skill_id"])
+                        st.session_state["task_detail_flash"] = f"已移除「{it['skill_name']}」"
+                        st.rerun()
+
+            st.divider()
+            del_ok = st.checkbox("确认删除本任务的评分标准（已产生的评价记录保留）",
+                                 key=f"rubric_delall_{rubric['id']}")
+            if st.button("删除评分标准", key=f"rubric_delbtn_{rubric['id']}", disabled=not del_ok):
+                db.delete_rubric(rubric["id"])
+                st.session_state["task_detail_flash"] = "已删除评分标准"
+                st.rerun()
 
 
 # ===================== 教师端：作品评价 =====================
@@ -1021,6 +1147,12 @@ def render_work_panel(tid, task):
                 content_text = s.get("content_text", "")
                 if s["file_name"]:
                     st.write(f"**提交文件**：{s['file_name']}")
+                    work_bytes = db.get_submission_file(s["id"])
+                    if work_bytes:
+                        st.download_button(
+                            "⬇️ 下载作品原文件", work_bytes, file_name=s["file_name"],
+                            mime=file_mime(s["file_name"]), key=f"dl_work_{s['id']}",
+                        )
                 if content_text:
                     with st.expander("查看作品内容", expanded=False):
                         st.text(content_text[:2000])
@@ -1770,6 +1902,19 @@ def render_student_tasks():
         with st.expander(f"📌 {t['title']}（截止：{t['deadline']}）"):
             st.write(f"**任务说明**：{t['description']}")
             st.markdown(f"**评价模式**：{ui.mode_chip(t['eval_mode'])}", unsafe_allow_html=True)
+
+            task_files = db.get_task_files(t["id"])
+            if task_files:
+                st.write(f"**任务附件（{len(task_files)} 个）**：")
+                for f in task_files:
+                    blob = db.get_task_file(f["id"])
+                    if blob:
+                        st.download_button(
+                            f"⬇️ 下载 {f['file_name']}", blob["data"], file_name=f["file_name"],
+                            mime=f["mime"] or file_mime(f["file_name"]),
+                            key=f"stf_{t['id']}_{f['id']}",
+                        )
+
             if (t.get("target_class") or "") or (t.get("target_group") or ""):
                 st.caption(f"发布范围：{task_range_text(t)}")
 
@@ -1815,6 +1960,12 @@ def render_student_tasks():
             existing = db.get_submission_by_task_student(t["id"], user["id"])
             if existing:
                 st.info(f"已提交：{existing['file_name']}（{existing['submitted_at'][:16]}）")
+                old_bytes = db.get_submission_file(existing["id"])
+                if old_bytes:
+                    st.download_button(
+                        "⬇️ 下载已提交的作品", old_bytes, file_name=existing["file_name"],
+                        mime=file_mime(existing["file_name"]), key=f"mywork_{existing['id']}",
+                    )
                 evals = db.get_evaluations_by_submission(existing["id"])
                 if evals:
                     overall = evaluation.get_submission_overall(existing["id"])
@@ -1830,7 +1981,7 @@ def render_student_tasks():
                 st.caption("综合模式：本任务既包含线下观察评分，也需要线上提交作品。")
 
             with st.form(f"submit_form_{t['id']}"):
-                uploaded = st.file_uploader("上传实操作品", type=["txt", "md", "docx", "xlsx", "pdf", "png", "jpg", "jpeg"], key=f"file_{t['id']}")
+                uploaded = st.file_uploader("上传实操作品（支持 .py 代码文件）", type=["py", "txt", "md", "docx", "xlsx", "pdf", "png", "jpg", "jpeg"], key=f"file_{t['id']}")
                 text_input = st.text_area("或直接输入作品内容（可选）", height=100, key=f"text_{t['id']}")
                 if st.form_submit_button("📤 提交作品"):
                     file_path = ""

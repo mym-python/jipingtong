@@ -86,6 +86,20 @@ def init_db():
         )
     """)
 
+    # 任务附件（任务说明的辅助材料：Word、Excel、图片等）
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS task_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL,
+            file_name TEXT NOT NULL,
+            mime TEXT DEFAULT '',
+            size INTEGER DEFAULT 0,
+            data BLOB,
+            uploaded_at TEXT NOT NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        )
+    """)
+
     # 学生作品提交 / 线下观察记录
     # eval_source: work=线上作品提交, observation=教师线下观察记录
     c.execute("""
@@ -158,6 +172,37 @@ def init_db():
         )
     """)
 
+    # 评分标准（模板）：先建标准，再通过标准里的条目关联技能点
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS rubrics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            course_id INTEGER,
+            task_id INTEGER,
+            name TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            created_by INTEGER,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY (created_by) REFERENCES users(id)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS rubric_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rubric_id INTEGER NOT NULL,
+            skill_id INTEGER NOT NULL,
+            criteria TEXT DEFAULT '',
+            weight REAL DEFAULT 1.0,
+            sort_order INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (rubric_id) REFERENCES rubrics(id) ON DELETE CASCADE,
+            FOREIGN KEY (skill_id) REFERENCES skills(id)
+        )
+    """)
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_rubric_items "
+              "ON rubric_items(rubric_id, skill_id)")
+
     # 成绩分析：导入的成绩数据集
     c.execute("""
         CREATE TABLE IF NOT EXISTS quality_scores (
@@ -196,6 +241,8 @@ def init_db():
     _ensure_column(conn, "users", "is_active", "INTEGER DEFAULT 1")
     _ensure_column(conn, "skills", "course_id", "INTEGER")
     _ensure_column(conn, "tasks", "course_id", "INTEGER")
+    _ensure_column(conn, "tasks", "rubric_id", "INTEGER")
+    _ensure_column(conn, "rubrics", "task_id", "INTEGER")
 
     # ---------- 数据一致性修复（可重复执行） ----------
     # 1) 同一任务重复关联同一技能点会重复评分、重复计入档案：保留最早一条
@@ -553,6 +600,7 @@ def delete_skill(sid):
         return False, usage
     conn = get_conn()
     try:
+        conn.execute("DELETE FROM rubric_items WHERE skill_id=?", (sid,))
         conn.execute("DELETE FROM task_skills WHERE skill_id=?", (sid,))
         conn.execute("DELETE FROM skills WHERE id=?", (sid,))
         conn.commit()
@@ -595,8 +643,9 @@ def update_task_obs_weight(task_id, obs_weight):
 def get_tasks(course_id=None):
     """course_id=None 返回全部（含课程名）；传课程 id 只返回该课程任务"""
     conn = get_conn()
-    base = ("SELECT t.*, c.name AS course_name FROM tasks t "
-            "LEFT JOIN courses c ON t.course_id = c.id")
+    base = ("SELECT t.*, c.name AS course_name, r.name AS rubric_name FROM tasks t "
+            "LEFT JOIN courses c ON t.course_id = c.id "
+            "LEFT JOIN rubrics r ON t.rubric_id = r.id")
     if course_id:
         rows = conn.execute(base + " WHERE t.course_id=? ORDER BY t.created_at DESC",
                             (course_id,)).fetchall()
@@ -737,6 +786,14 @@ def update_task_skill_criteria(ts_id, criteria):
     conn.close()
 
 
+def remove_task_skill(task_id, skill_id):
+    """解除任务与某技能点的关联（评分标准中移除条目时调用）"""
+    conn = get_conn()
+    conn.execute("DELETE FROM task_skills WHERE task_id=? AND skill_id=?", (task_id, skill_id))
+    conn.commit()
+    conn.close()
+
+
 def get_task_skills(task_id):
     conn = get_conn()
     rows = conn.execute("""
@@ -746,6 +803,188 @@ def get_task_skills(task_id):
     """, (task_id,)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+# ===================== 评分标准（模板） =====================
+def create_rubric(course_id, name, description="", created_by=None, task_id=None):
+    """新建评分标准；绑定任务时表示该任务专用标准"""
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO rubrics(course_id,task_id,name,description,created_by,created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (course_id, task_id, name.strip(), description.strip(), created_by,
+         datetime.now().isoformat())
+    )
+    conn.commit()
+    rid = cur.lastrowid
+    conn.close()
+    return rid
+
+
+def get_rubrics(course_id=None):
+    """评分标准列表（含课程名与条目数）；course_id=None 返回全部"""
+    conn = get_conn()
+    base = ("SELECT r.*, c.name AS course_name, "
+            "(SELECT COUNT(*) FROM rubric_items i WHERE i.rubric_id = r.id) AS item_count "
+            "FROM rubrics r LEFT JOIN courses c ON r.course_id = c.id")
+    if course_id:
+        rows = conn.execute(base + " WHERE r.course_id=? ORDER BY r.id DESC", (course_id,)).fetchall()
+    else:
+        rows = conn.execute(base + " ORDER BY r.id DESC").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_rubric(rid):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM rubrics WHERE id=?", (rid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_rubric_by_task(task_id):
+    """任务专用评分标准（一个任务一份）"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM rubrics WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def update_rubric(rid, name, description=""):
+    conn = get_conn()
+    conn.execute("UPDATE rubrics SET name=?, description=? WHERE id=?",
+                 (name.strip(), description.strip(), rid))
+    conn.commit()
+    conn.close()
+
+
+def delete_rubric(rid):
+    """删除评分标准：解除任务引用后删除，已应用到任务的技能点与标准保留"""
+    conn = get_conn()
+    try:
+        conn.execute("UPDATE tasks SET rubric_id=NULL WHERE rubric_id=?", (rid,))
+        conn.execute("DELETE FROM rubrics WHERE id=?", (rid,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_rubric_items(rubric_id):
+    conn = get_conn()
+    rows = conn.execute("""
+        SELECT i.*, s.name AS skill_name, s.category AS skill_category,
+               s.description AS skill_desc
+        FROM rubric_items i JOIN skills s ON i.skill_id = s.id
+        WHERE i.rubric_id=? ORDER BY i.sort_order, i.id
+    """, (rubric_id,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_rubric_item(rubric_id, skill_id, criteria="", weight=1.0):
+    """向评分标准添加技能点及评价标准；同一标准内同一技能点只保留一条"""
+    conn = get_conn()
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order),0)+1 FROM rubric_items WHERE rubric_id=?", (rubric_id,)
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO rubric_items(rubric_id,skill_id,criteria,weight,sort_order,created_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(rubric_id,skill_id) DO UPDATE SET "
+        "criteria=excluded.criteria, weight=excluded.weight",
+        (rubric_id, skill_id, criteria, float(weight), order, datetime.now().isoformat())
+    )
+    conn.commit()
+    conn.close()
+
+
+def update_rubric_item(item_id, criteria, weight):
+    conn = get_conn()
+    conn.execute("UPDATE rubric_items SET criteria=?, weight=? WHERE id=?",
+                 (criteria, float(weight), item_id))
+    conn.commit()
+    conn.close()
+
+
+def delete_rubric_item(item_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM rubric_items WHERE id=?", (item_id,))
+    conn.commit()
+    conn.close()
+
+
+def apply_rubric_to_task(task_id, rubric_id):
+    """把评分标准条目写入任务技能点（标准与权重同步），并记录任务所用标准"""
+    items = get_rubric_items(rubric_id)
+    keep = {it["skill_id"] for it in items}
+    for it in items:
+        add_task_skill(task_id, it["skill_id"], it["criteria"], it["weight"])
+
+    conn = get_conn()
+    # 清理不在标准中、且尚无评价记录的旧关联，保证技能点以标准为准
+    rows = conn.execute(
+        "SELECT ts.id, ts.skill_id FROM task_skills ts WHERE ts.task_id=?", (task_id,)
+    ).fetchall()
+    for r in rows:
+        if r["skill_id"] in keep:
+            continue
+        used = conn.execute(
+            "SELECT COUNT(*) FROM evaluations e JOIN submissions s ON e.submission_id = s.id "
+            "WHERE s.task_id=? AND e.skill_id=?", (task_id, r["skill_id"])
+        ).fetchone()[0]
+        final_used = conn.execute(
+            "SELECT COUNT(*) FROM final_evaluations WHERE task_id=? AND skill_id=?",
+            (task_id, r["skill_id"])
+        ).fetchone()[0]
+        if not used and not final_used:
+            conn.execute("DELETE FROM task_skills WHERE id=?", (r["id"],))
+
+    conn.execute("UPDATE tasks SET rubric_id=? WHERE id=?", (rubric_id, task_id))
+    conn.commit()
+    conn.close()
+    return len(items)
+
+
+# ===================== 任务附件 =====================
+def add_task_file(task_id, file_name, data, mime=""):
+    """任务说明附件入库（Word、Excel、图片等）"""
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO task_files(task_id,file_name,mime,size,data,uploaded_at) VALUES(?,?,?,?,?,?)",
+        (task_id, file_name, mime, len(data or b""), data, datetime.now().isoformat())
+    )
+    conn.commit()
+    fid = cur.lastrowid
+    conn.close()
+    return fid
+
+
+def get_task_files(task_id):
+    """附件列表（不读取文件内容）"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, task_id, file_name, mime, size, uploaded_at FROM task_files "
+        "WHERE task_id=? ORDER BY id", (task_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_task_file(file_id):
+    conn = get_conn()
+    row = conn.execute("SELECT file_name, data FROM task_files WHERE id=?", (file_id,)).fetchone()
+    conn.close()
+    if not row or row["data"] is None:
+        return None
+    return {"file_name": row["file_name"], "data": bytes(row["data"])}
+
+
+def delete_task_file(file_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM task_files WHERE id=?", (file_id,))
+    conn.commit()
+    conn.close()
 
 
 # ===================== 提交作品相关 =====================

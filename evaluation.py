@@ -14,14 +14,14 @@ from config import UPLOAD_DIR
 def parse_work_file(file_data, file_name: str) -> str:
     """
     解析学生作品文件，提取文本内容用于 AI 评分
-    支持: .txt, .md, .docx, .xlsx
+    支持: .py, .txt, .md, .docx, .xlsx
     file_data 可以是字节内容（云端）或本地文件路径（兼容旧数据）
     其他类型返回文件名作为提示
     """
     ext = os.path.splitext(file_name)[1].lower()
     is_bytes = isinstance(file_data, (bytes, bytearray))
     try:
-        if ext in (".txt", ".md"):
+        if ext in (".py", ".txt", ".md"):
             if is_bytes:
                 return bytes(file_data).decode("utf-8", errors="ignore")
             with open(file_data, "r", encoding="utf-8", errors="ignore") as f:
