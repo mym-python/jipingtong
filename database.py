@@ -368,6 +368,10 @@ def _migrate_submission_files(conn):
     if not cols or "id" in cols:
         return
     conn.execute("ALTER TABLE submission_files RENAME TO submission_files_old")
+    if dbcompat.IS_POSTGRES:
+        # PostgreSQL 重命名表后主键索引名仍是旧名，需一并改名，否则新表建主键会冲突
+        conn.execute("ALTER TABLE submission_files_old "
+                     "RENAME CONSTRAINT submission_files_pkey TO submission_files_old_pkey")
     conn.execute("""
         CREATE TABLE submission_files (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
