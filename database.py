@@ -21,7 +21,7 @@ def get_conn():
 
 
 # 表结构版本：新增表或字段时加 1，init_db 据此决定是否执行建表与迁移
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _schema_current(conn):
@@ -145,9 +145,11 @@ def init_db():
 
     # 作品原文件（独立表存放，避免列表查询把大文件读进内存；
     # 云端部署时磁盘是临时的，文件必须随数据一起持久化）
+    # 一次提交可绑定多个文件，学生提交作品不限制数量
     c.execute("""
         CREATE TABLE IF NOT EXISTS submission_files (
-            submission_id INTEGER PRIMARY KEY,
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
             file_name TEXT DEFAULT '',
             data BLOB,
             updated_at TEXT,
@@ -312,6 +314,7 @@ def init_db():
     _ensure_column(conn, "tasks", "rubric_id", "INTEGER")
     _ensure_column(conn, "rubrics", "task_id", "INTEGER")
     _ensure_column(conn, "rubric_dimension_skills", "weight", "REAL DEFAULT 1.0")
+    _migrate_submission_files(conn)
     _migrate_items_to_dimensions(conn)
 
     # ---------- 数据一致性修复（可重复执行） ----------
@@ -357,6 +360,30 @@ def _ensure_column(conn, table, column, declaration):
     cols = dbcompat.table_columns(conn, table)
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def _migrate_submission_files(conn):
+    """旧表一行只能存一个作品文件，重建为支持多文件的表结构"""
+    cols = dbcompat.table_columns(conn, "submission_files")
+    if not cols or "id" in cols:
+        return
+    conn.execute("ALTER TABLE submission_files RENAME TO submission_files_old")
+    conn.execute("""
+        CREATE TABLE submission_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            file_name TEXT DEFAULT '',
+            data BLOB,
+            updated_at TEXT,
+            FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute(
+        "INSERT INTO submission_files(submission_id,file_name,data,updated_at) "
+        "SELECT submission_id,file_name,data,updated_at FROM submission_files_old"
+    )
+    conn.execute("DROP TABLE submission_files_old")
+    conn.commit()
 
 
 def _migrate_items_to_dimensions(conn):
@@ -1282,21 +1309,119 @@ def create_submission(task_id, student_id, file_path="", file_name="", content_t
 
 
 def _save_submission_file(conn, submission_id, file_name, file_data):
-    """作品文件落库（覆盖式写入）"""
+    """写入单个作品文件（同名文件覆盖，其余保留）"""
     if file_data is None:
         return
     conn.execute("DELETE FROM submission_files WHERE submission_id=?", (submission_id,))
+    _add_submission_file(conn, submission_id, file_name, file_data)
+
+
+def _add_submission_file(conn, submission_id, file_name, file_data):
+    if file_data is None:
+        return
+    conn.execute(
+        "DELETE FROM submission_files WHERE submission_id=? AND file_name=?",
+        (submission_id, file_name)
+    )
     conn.execute(
         "INSERT INTO submission_files(submission_id,file_name,data,updated_at) VALUES(?,?,?,?)",
         (submission_id, file_name, file_data, datetime.now().isoformat())
     )
 
 
-def get_submission_file(submission_id):
-    """取作品原始文件，返回 bytes 或 None"""
+def _refresh_submission_summary(conn, submission_id):
+    """按当前文件列表刷新提交记录上的文件名摘要"""
+    rows = conn.execute(
+        "SELECT file_name FROM submission_files WHERE submission_id=? ORDER BY id",
+        (submission_id,)
+    ).fetchall()
+    names = [r["file_name"] for r in rows if r["file_name"]]
+    if not names:
+        summary = "（无文件）"
+    elif len(names) == 1:
+        summary = names[0]
+    else:
+        summary = f"{names[0]} 等 {len(names)} 个文件"
+    conn.execute("UPDATE submissions SET file_name=? WHERE id=?", (summary, submission_id))
+    return summary
+
+
+def add_submission_files(task_id, student_id, files, content_text="", eval_source="work"):
+    """追加作品文件（不限制数量），文件名相同则覆盖
+    files: [{"name": 文件名, "data": 字节}]
+    新增文件后清除旧评价与综合评分，等待重新评分
+    """
+    existing = get_submission_by_task_student(task_id, student_id, eval_source)
+    conn = get_conn()
+    now = datetime.now().isoformat()
+    if existing:
+        sid = existing["id"]
+        text = content_text if content_text else (existing.get("content_text") or "")
+        conn.execute(
+            "UPDATE submissions SET content_text=?, submitted_at=?, status='submitted' WHERE id=?",
+            (text, now, sid)
+        )
+    else:
+        cur = conn.execute(
+            "INSERT INTO submissions(task_id,student_id,file_path,file_name,content_text,"
+            "submitted_at,status,eval_source) VALUES(?,?,?,?,?,?,?,?)",
+            (task_id, student_id, "", "", content_text, now, "submitted", eval_source)
+        )
+        sid = cur.lastrowid
+    for f in files or []:
+        _add_submission_file(conn, sid, f.get("name", ""), f.get("data"))
+    _refresh_submission_summary(conn, sid)
+    conn.execute("DELETE FROM evaluations WHERE submission_id=?", (sid,))
+    conn.execute("DELETE FROM final_evaluations WHERE task_id=? AND student_id=?",
+                 (task_id, student_id))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+def get_submission_files(submission_id):
+    """取某次提交的全部作品文件（含内容字节）"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, file_name, data, updated_at FROM submission_files "
+        "WHERE submission_id=? ORDER BY id", (submission_id,)
+    ).fetchall()
+    conn.close()
+    return [{"id": r["id"], "file_name": r["file_name"] or "",
+             "data": bytes(r["data"]) if r["data"] is not None else b"",
+             "updated_at": r["updated_at"]} for r in rows]
+
+
+def delete_submission_file(file_id):
+    """删除单个作品文件，并清除该提交的评价"""
     conn = get_conn()
     row = conn.execute(
-        "SELECT data FROM submission_files WHERE submission_id=?", (submission_id,)
+        "SELECT submission_id FROM submission_files WHERE id=?", (file_id,)
+    ).fetchone()
+    if not row:
+        conn.close()
+        return None
+    sid = row["submission_id"]
+    conn.execute("DELETE FROM submission_files WHERE id=?", (file_id,))
+    _refresh_submission_summary(conn, sid)
+    conn.execute("DELETE FROM evaluations WHERE submission_id=?", (sid,))
+    sub = conn.execute(
+        "SELECT task_id, student_id FROM submissions WHERE id=?", (sid,)
+    ).fetchone()
+    if sub:
+        conn.execute("DELETE FROM final_evaluations WHERE task_id=? AND student_id=?",
+                     (sub["task_id"], sub["student_id"]))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+def get_submission_file(submission_id):
+    """取作品原始文件（多个文件时返回第一个），返回 bytes 或 None"""
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT data FROM submission_files WHERE submission_id=? ORDER BY id LIMIT 1",
+        (submission_id,)
     ).fetchone()
     conn.close()
     if not row or row["data"] is None:

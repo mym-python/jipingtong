@@ -55,12 +55,15 @@ def parse_work_file(file_data, file_name: str) -> str:
 
 
 def _load_work_content(submission) -> str:
-    """读取作品文本：优先数据库原始文件，兼容本地文件路径与粘贴文本"""
-    work_content = ""
-    file_bytes = db.get_submission_file(submission["id"])
-    if file_bytes:
-        work_content = parse_work_file(file_bytes, submission["file_name"])
-    elif submission["file_path"] and os.path.exists(submission["file_path"]):
+    """读取作品文本：合并全部提交文件，兼容本地文件路径与粘贴文本"""
+    files = db.get_submission_files(submission["id"])
+    parts = []
+    for f in files:
+        text = parse_work_file(f["data"], f["file_name"])
+        if text:
+            parts.append(f"【{f['file_name']}】\n{text}")
+    work_content = "\n\n".join(parts)
+    if not files and submission["file_path"] and os.path.exists(submission["file_path"]):
         work_content = parse_work_file(submission["file_path"], submission["file_name"])
     if submission["content_text"]:
         work_content = (work_content + "\n" + submission["content_text"]).strip()

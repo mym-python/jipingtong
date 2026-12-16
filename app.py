@@ -1204,13 +1204,13 @@ def render_work_panel(tid, task):
             with st.expander(f"📄 {s['student_name']} - {s['file_name']}（{s['submitted_at'][:16]}）"):
                 # 显示作品内容
                 content_text = s.get("content_text", "")
-                if s["file_name"]:
-                    st.write(f"**提交文件**：{s['file_name']}")
-                    work_bytes = db.get_submission_file(s["id"])
-                    if work_bytes:
+                work_files = db.get_submission_files(s["id"])
+                if work_files:
+                    st.write(f"**提交文件（{len(work_files)} 个）**：")
+                    for wf in work_files:
                         st.download_button(
-                            "⬇️ 下载作品原文件", work_bytes, file_name=s["file_name"],
-                            mime=file_mime(s["file_name"]), key=f"dl_work_{s['id']}",
+                            f"⬇️ {wf['file_name']}", wf["data"], file_name=wf["file_name"],
+                            mime=file_mime(wf["file_name"]), key=f"dl_work_{s['id']}_{wf['id']}",
                         )
                 if content_text:
                     with st.expander("查看作品内容", expanded=False):
@@ -2069,13 +2069,22 @@ def render_student_tasks():
             # 作品分析法 / 综合模式：线上提交作品
             existing = db.get_submission_by_task_student(t["id"], user["id"])
             if existing:
-                st.info(f"已提交：{existing['file_name']}（{existing['submitted_at'][:16]}）")
-                old_bytes = db.get_submission_file(existing["id"])
-                if old_bytes:
-                    st.download_button(
-                        "⬇️ 下载已提交的作品", old_bytes, file_name=existing["file_name"],
-                        mime=file_mime(existing["file_name"]), key=f"mywork_{existing['id']}",
+                files = db.get_submission_files(existing["id"])
+                if files:
+                    st.info(f"已提交 {len(files)} 个作品文件"
+                            f"（最近提交 {existing['submitted_at'][:16]}）")
+                else:
+                    st.info(f"已保存作品说明（{existing['submitted_at'][:16]}）")
+                for f in files:
+                    fc1, fc2 = st.columns([4, 1])
+                    fc1.download_button(
+                        f"⬇️ {f['file_name']}", f["data"], file_name=f["file_name"],
+                        mime=file_mime(f["file_name"]),
+                        key=f"mywork_{existing['id']}_{f['id']}",
                     )
+                    if fc2.button("删除", key=f"delfile_{f['id']}"):
+                        db.delete_submission_file(f["id"])
+                        st.rerun()
                 evals = db.get_evaluations_by_submission(existing["id"])
                 if evals:
                     overall = evaluation.get_submission_overall(existing["id"])
@@ -2100,27 +2109,23 @@ def render_student_tasks():
                 st.caption("综合模式：本任务既包含线下观察评分，也需要线上提交作品。")
 
             with st.form(f"submit_form_{t['id']}"):
-                uploaded = st.file_uploader("上传实操作品（支持 .py 代码文件）", type=["py", "txt", "md", "docx", "xlsx", "pdf", "png", "jpg", "jpeg"], key=f"file_{t['id']}")
+                uploaded_files = st.file_uploader(
+                    "上传实操作品（可一次选择多个文件，不限数量，支持 .py 代码）",
+                    type=["py", "txt", "md", "docx", "doc", "xlsx", "pptx",
+                          "pdf", "png", "jpg", "jpeg", "zip"],
+                    accept_multiple_files=True, key=f"file_{t['id']}",
+                )
                 text_input = st.text_area("或直接输入作品内容（可选）", height=100, key=f"text_{t['id']}")
-                if st.form_submit_button("📤 提交作品"):
-                    file_path = ""
-                    file_name = ""
-                    file_bytes = None
-                    if uploaded is not None:
-                        file_bytes = uploaded.getvalue()
-                        file_name = uploaded.name
-                        # 本地运行时额外留一份磁盘副本；云端部署以数据库为准
-                        if not dbcompat.IS_POSTGRES:
-                            save_name = f"{user['id']}_{t['id']}_{int(time.time())}_{uploaded.name}"
-                            file_path = os.path.join(UPLOAD_DIR, save_name)
-                            with open(file_path, "wb") as f:
-                                f.write(file_bytes)
-                    if uploaded is None and not text_input:
+                if st.form_submit_button("📤 提交 / 追加作品"):
+                    new_files = [{"name": u.name, "data": u.getvalue()}
+                                 for u in (uploaded_files or [])]
+                    if not new_files and not text_input:
                         st.error("请上传文件或输入作品内容")
                     else:
-                        db.create_submission(t["id"], user["id"], file_path, file_name, text_input,
-                                             eval_source="work", file_data=file_bytes)
-                        st.success("作品提交成功！")
+                        db.add_submission_files(t["id"], user["id"], new_files,
+                                                text_input, eval_source="work")
+                        st.success(f"已提交 {len(new_files)} 个作品文件" if new_files
+                                   else "作品内容已保存")
                         st.rerun()
 
 
