@@ -86,11 +86,13 @@ def _rubric_items(task_id):
     items = []
     for d in dims:
         name_by_id = dict(zip(d["skill_ids"], d["skill_names"]))
+        desc_by_id = d.get("skill_descs") or {}
         for sid, w in d["skill_weights"].items():
             items.append({
                 "dimension": d,
                 "skill_id": sid,
                 "skill_name": name_by_id.get(sid, ""),
+                "skill_desc": desc_by_id.get(sid, ""),
                 "max_points": round(float(d["max_score"]) * float(w), 3),
             })
     return dims, items
@@ -174,6 +176,7 @@ def run_ai_grading(submission_id: int) -> list:
                 max_points=it["max_points"],
                 work_content=work_content,
                 file_name=submission["file_name"],
+                skill_desc=it.get("skill_desc", ""),
             )
             key = item_key(d["id"], it["skill_id"])
             scores[key] = r["score"]
@@ -261,7 +264,11 @@ def get_submission_overall(submission_id: int) -> dict:
         overall = 100 * num / den if den else 0
     else:
         overall = sum(e["score"] for e in evaluations) / len(evaluations)
-    mastery = ai_service.summarize_mastery(skill_scores)
+    dim_scores = []
+    for r in db.get_dimension_scores(submission_id):
+        dim_scores.append({"name": r["dimension_name"], "score": float(r["score"]),
+                           "max_score": float(r["max_score"] or 0)})
+    mastery = ai_service.summarize_mastery(skill_scores, dim_scores)
 
     return {
         "skills": evaluations,

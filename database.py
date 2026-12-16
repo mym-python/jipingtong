@@ -1169,7 +1169,8 @@ def get_dimensions(rubric_id):
         (rubric_id,)
     ).fetchall()
     links = conn.execute(
-        "SELECT ds.dimension_id, ds.skill_id, ds.weight, s.name AS skill_name "
+        "SELECT ds.dimension_id, ds.skill_id, ds.weight, s.name AS skill_name, "
+        "s.description AS skill_desc "
         "FROM rubric_dimension_skills ds JOIN skills s ON ds.skill_id = s.id "
         "WHERE ds.dimension_id IN (SELECT id FROM rubric_dimensions WHERE rubric_id=?) "
         "ORDER BY ds.id", (rubric_id,)
@@ -1184,6 +1185,7 @@ def get_dimensions(rubric_id):
         items = by_dim.get(r["id"], [])
         d["skill_ids"] = [i["skill_id"] for i in items]
         d["skill_names"] = [i["skill_name"] for i in items]
+        d["skill_descs"] = {i["skill_id"]: (i["skill_desc"] or "") for i in items}
         d["skill_weights"] = {i["skill_id"]: float(i["weight"] or 1.0) for i in items}
         out.append(d)
     return out
@@ -1545,23 +1547,39 @@ def delete_final_evaluations(task_id, student_id):
 
 
 # ===================== 学生成长档案 =====================
-def get_student_archive(student_id):
+def get_student_archive(student_id, course_id=None, task_id=None):
     """
     获取学生技能成长档案：
-    按技能点聚合所有任务的评分，计算平均得分率，反映掌握路径。
+    按技能点聚合评分，计算平均得分率。
+    可按课程或按任务筛选，用于分别生成课程档案、任务档案。
     综合模式任务若已生成最终评分，则以最终评分为准（避免观察/作品重复计数）。
     """
     conn = get_conn()
-    raw = conn.execute("""
+    cond, params = "", [student_id]
+    if task_id:
+        cond += " AND sub.task_id=?"
+        params.append(task_id)
+    if course_id:
+        cond += " AND sub.task_id IN (SELECT id FROM tasks WHERE course_id=?)"
+        params.append(course_id)
+    raw = conn.execute(f"""
         SELECT e.score, e.skill_id, e.submission_id, sub.task_id
         FROM evaluations e
         JOIN submissions sub ON e.submission_id = sub.id
-        WHERE sub.student_id = ?
-    """, (student_id,)).fetchall()
-    finals = conn.execute("""
+        WHERE sub.student_id = ?{cond}
+    """, tuple(params)).fetchall()
+
+    fcond, fparams = "", [student_id]
+    if task_id:
+        fcond += " AND fe.task_id=?"
+        fparams.append(task_id)
+    if course_id:
+        fcond += " AND fe.task_id IN (SELECT id FROM tasks WHERE course_id=?)"
+        fparams.append(course_id)
+    finals = conn.execute(f"""
         SELECT fe.score, fe.skill_id, fe.task_id
-        FROM final_evaluations fe WHERE fe.student_id = ?
-    """, (student_id,)).fetchall()
+        FROM final_evaluations fe WHERE fe.student_id = ?{fcond}
+    """, tuple(fparams)).fetchall()
     skills = {s["id"]: s for s in (dict(r) for r in conn.execute(
         "SELECT s.*, c.name AS course_name FROM skills s "
         "LEFT JOIN courses c ON s.course_id = c.id"

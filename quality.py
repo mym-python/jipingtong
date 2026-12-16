@@ -240,6 +240,29 @@ def _build_analysis(n, mean, median, std, vmax, vmin, buckets, pass_rate, excell
 
 
 # ===================== 从任务评价汇总成绩 =====================
+def rows_to_xlsx(rows, sheet_title="成绩"):
+    """把汇总成绩导出为 Excel（序号、姓名、学号、班级、成绩）"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (sheet_title or "成绩")[:31]
+    ws.append(["序号", "姓名", "学号", "班级", "成绩"])
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.alignment = Alignment(horizontal="center")
+    for i, r in enumerate(rows, 1):
+        ws.append([i, r.get("name", ""), r.get("student_no", ""),
+                   r.get("class_name", ""), r.get("score", 0)])
+    for col, width in zip("ABCDE", [8, 14, 18, 18, 10]):
+        ws.column_dimensions[col].width = width
+    ws.freeze_panes = "A2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def collect_task_scores(task_id):
     """优先综合评分，其次作品评分，再次观察评分；返回可直接分析的成绩行"""
     rows = []

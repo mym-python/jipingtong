@@ -1282,6 +1282,8 @@ def render_work_panel(tid, task):
                                        if ev else "")
                                 st.markdown(f"技能点：{name_by_id.get(sid, '')}"
                                             f"（本维度分值 {maxp:g} 分）{tag}")
+                                if (d.get("skill_descs") or {}).get(sid):
+                                    st.caption(f"技能点说明：{d['skill_descs'][sid]}")
                                 c1, c2 = st.columns([1, 3])
                                 with c1:
                                     v = st.slider(
@@ -1589,6 +1591,14 @@ def render_teacher_quality():
             task_options = {t["title"]: t["id"] for t in tasks}
             picked = st.selectbox("选择实操任务", list(task_options.keys()), key="quality_task_pick")
             rows = quality.collect_task_scores(task_options[picked])
+            if rows:
+                st.download_button(
+                    "⬇️ 导出该任务成绩（Excel）",
+                    data=quality.rows_to_xlsx(rows, picked[:20]),
+                    file_name=f"{picked}-成绩.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True, key="quality_task_export",
+                )
             if rows:
                 st.caption(f"已汇总 {len(rows)} 名学生的成绩（优先综合分，其次作品分，再次观察分）")
                 preview = pd.DataFrame(rows)
@@ -1935,7 +1945,31 @@ def render_teacher_archives():
     sid = student_options[selected]
     student = db.get_user(sid)
 
-    archive = db.get_student_archive(sid)
+    # 档案范围：全部 / 按课程 / 按任务
+    scope = st.radio("档案范围", ["全部", "按课程", "按任务"], horizontal=True,
+                     key="archive_scope")
+    course_id = None
+    task_id = None
+    scope_label = "全部任务"
+    if scope == "按课程":
+        course_opts = {c["name"]: c["id"] for c in db.get_courses()}
+        if course_opts:
+            pick = st.selectbox("选择课程", list(course_opts.keys()), key="archive_course_pick")
+            course_id = course_opts[pick]
+            scope_label = f"课程：{pick}"
+        else:
+            st.info("暂无课程")
+    elif scope == "按任务":
+        task_opts = {t["title"]: t["id"] for t in db.get_tasks()}
+        if task_opts:
+            pick = st.selectbox("选择任务", list(task_opts.keys()), key="archive_task_pick")
+            task_id = task_opts[pick]
+            scope_label = f"任务：{pick}"
+        else:
+            st.info("暂无任务")
+
+    st.caption(f"当前档案范围：{scope_label}")
+    archive = db.get_student_archive(sid, course_id=course_id, task_id=task_id)
 
     if archive:
         avg = round(sum(a["avg_score"] or 0 for a in archive) / len(archive), 1)

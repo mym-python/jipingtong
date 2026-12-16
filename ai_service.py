@@ -123,8 +123,13 @@ def ai_grade_dimension(dimension: str, points: str, max_score: float,
 学生作品内容：
 {content_preview}
 
-请严格按照评分要点打分，输出 JSON：
-{{"score": 分数(0-{max_score}之间的数字), "comment": "该维度的简要评语，指出依据与不足"}}
+要求：
+1. 严格按评分要点打分，只评本维度/本技能点，不要评价其他维度
+2. 评语必须针对本项独立撰写，指出作品中的具体证据（文件名、代码片段、图表要素等），不得与其他技能点复用同一句评语
+3. 若维度名称中带有"技能点说明"，请结合该说明展开分析
+
+请输出 JSON：
+{{"score": 分数(0-{max_score}之间的数字), "comment": "针对本项的简要评语，说明得分依据与具体不足"}}
 
 只输出 JSON，不要其他内容。"""
 
@@ -154,10 +159,15 @@ def ai_grade_dimension(dimension: str, points: str, max_score: float,
 
 
 def ai_grade_skill(skill_name: str, dimension: str, points: str, max_points: float,
-                   work_content: str, file_name: str = "") -> dict:
-    """按技能点给分：该技能点在本评分维度内的分值为 max_points"""
+                   work_content: str, file_name: str = "", skill_desc: str = "") -> dict:
+    """按技能点给分：该技能点在本评分维度内的分值为 max_points
+    评语需针对该技能点独立分析，并结合技能点描述
+    """
+    title = f"{dimension}－技能点：{skill_name}"
+    if skill_desc:
+        title += f"（技能点说明：{skill_desc}）"
     return ai_grade_dimension(
-        dimension=f"{dimension}－技能点：{skill_name}",
+        dimension=title,
         points=points or "按该技能点在任务中的实际表现评分",
         max_score=max_points,
         work_content=work_content,
@@ -244,39 +254,50 @@ def ai_grade_work(skill_name: str, criteria: str, work_content: str, file_name: 
         return {"score": 0, "comment": f"[AI 评分失败：{str(e)}]"}
 
 
-def summarize_mastery(skill_scores: list) -> str:
+def summarize_mastery(skill_scores: list, dim_scores: list = None) -> str:
     """
-    根据各技能点得分率，AI 判断学生技能掌握程度并给出建议
-    skill_scores: [{"skill_name": str, "score": float}, ...]
+    根据各技能点得分与各维度总得分，AI 判断学生技能掌握程度并给出建议
+    skill_scores: [{"skill_name": str, "score": float}, ...]（百分制）
+    dim_scores:   [{"name": str, "score": float, "max_score": float}, ...]（维度得分）
     """
     client = _get_client()
     if client is None:
-        return _fallback_mastery(skill_scores)
+        return _fallback_mastery(skill_scores, dim_scores)
 
     skills_text = "\n".join([f"- {s['skill_name']}: {s['score']}分" for s in skill_scores])
-    prompt = f"""以下是学生在本次实操中各技能点的得分情况（满分100）：
+    dim_text = ""
+    if dim_scores:
+        dim_text = "\n\n各评分维度总得分：\n" + "\n".join([
+            f"- {d['name']}: {d['score']:g}/{d['max_score']:g} 分"
+            f"（得分率 {round(100 * d['score'] / d['max_score'], 1) if d['max_score'] else 0}%）"
+            for d in dim_scores
+        ])
+    prompt = f"""以下是学生在本次实操中的评分结果：{dim_text}
+
+各技能点得分（满分100）：
 {skills_text}
 
-请分析该学生的技能掌握程度：
-1. 指出掌握较好的技能点
-2. 指出薄弱技能点（得分低于70分）
-3. 给出针对性的提升建议
+请综合“各维度总得分”和“各技能点得分”分析该学生的技能掌握程度：
+1. 先按维度说明整体表现（哪个维度失分最多、哪个维度完成较好），引用维度得分
+2. 再指出掌握较好的技能点
+3. 指出薄弱技能点（得分低于70分，或维度得分率低于60%）
+4. 结合维度失分原因给出针对性的提升建议
 
-请用简洁的语言输出，分点陈述。"""
+请用简洁的语言输出，分点陈述，不要泛泛而谈。"""
 
     try:
         resp = client.chat.completions.create(
             model=DEEPSEEK_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.5,
-            max_tokens=600,
+            max_tokens=700,
         )
         return resp.choices[0].message.content.strip()
     except Exception as e:
-        return f"[分析失败：{str(e)}]\n\n{_fallback_mastery(skill_scores)}"
+        return f"[分析失败：{str(e)}]\n\n{_fallback_mastery(skill_scores, dim_scores)}"
 
 
-def _fallback_mastery(skill_scores: list) -> str:
+def _fallback_mastery(skill_scores: list, dim_scores: list = None) -> str:
     if not skill_scores:
         return "暂无评分数据"
     weak = [s for s in skill_scores if s["score"] < 70]
