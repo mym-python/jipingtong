@@ -1001,81 +1001,96 @@ def render_teacher_task_detail():
             st.markdown(f"**当前标准：{rubric['name']}**")
             if rubric["description"]:
                 st.caption(rubric["description"])
-            st.caption("🟢 AI 已配置，可生成评价标准" if ai_service.is_ai_available()
+            st.caption("🟢 AI 已配置，可生成评分要点并自动评分" if ai_service.is_ai_available()
                        else "🔴 AI 未配置，生成时将使用默认模板")
 
-            items = db.get_rubric_items(rubric["id"])
-            if items:
+            dims = db.get_dimensions(rubric["id"])
+            total_score = sum(float(d["max_score"] or 0) for d in dims)
+            if dims:
                 st.dataframe(pd.DataFrame([{
-                    "技能点": it["skill_name"],
-                    "分类": it["skill_category"] or "未分类",
-                    "权重": it["weight"],
-                    "标准字数": len(it["criteria"] or ""),
-                } for it in items]), use_container_width=True, hide_index=True)
+                    "序号": i + 1,
+                    "评分维度": d["name"],
+                    "分值": d["max_score"],
+                    "关联技能点": "、".join(d["skill_names"]) or "未关联",
+                    "评分要点": (d["points"] or "")[:40] + ("…" if len(d["points"] or "") > 40 else ""),
+                } for i, d in enumerate(dims)]), use_container_width=True, hide_index=True)
+                st.caption(f"维度合计 {total_score:g} 分；技能点得分按所关联维度的得分率折算为百分制。")
+                if abs(total_score - 100) > 0.01:
+                    st.info("建议各维度分值合计为 100 分，便于与百分制成绩对照（不影响折算）。")
             else:
-                st.caption("尚未关联技能点。")
+                st.caption("尚未添加评分维度。请按维度录入分值、评分要点，并关联技能点。")
 
-            # 逐条关联技能点（一个或多个）
-            linked = {it["skill_id"] for it in items}
-            available = [s for s in course_skills if s["id"] not in linked]
-            if available:
-                with st.form(f"rubric_add_item_{tid}"):
-                    opts = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
-                            for s in available}
-                    picked = st.selectbox("关联技能点", list(opts.keys()))
-                    crit = st.text_area("评价标准（可留空，保存后用 AI 生成）", height=140)
-                    weight = st.number_input("权重", min_value=0.1, max_value=10.0,
-                                             value=1.0, step=0.1)
-                    if st.form_submit_button("添加技能点"):
-                        db.add_rubric_item(rubric["id"], opts[picked], crit.strip(), weight)
+            # 逐条新增维度
+            with st.form(f"dim_add_{tid}"):
+                st.markdown("**新增评分维度**")
+                d1, d2 = st.columns([3, 1])
+                dim_name = d1.text_input("评分维度", placeholder="如：数据清洗与处理")
+                dim_max = d2.number_input("分值", min_value=1.0, max_value=100.0,
+                                          value=10.0, step=1.0)
+                dim_points = st.text_area("评分要点（可留空，保存后用 AI 生成）", height=110)
+                skill_opts = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
+                              for s in course_skills}
+                picked_names = st.multiselect("关联技能点（可多选）", list(skill_opts.keys()))
+                if st.form_submit_button("添加维度", type="primary"):
+                    if not dim_name.strip():
+                        st.error("请填写评分维度名称")
+                    elif not picked_names:
+                        st.error("请至少关联一个技能点")
+                    else:
+                        db.add_dimension(rubric["id"], dim_name, dim_max, dim_points,
+                                         [skill_opts[p] for p in picked_names])
                         db.apply_rubric_to_task(tid, rubric["id"])
-                        st.session_state["task_detail_flash"] = (
-                            f"已关联技能点「{picked.split('（')[0]}」")
+                        st.session_state["task_detail_flash"] = f"已添加评分维度「{dim_name.strip()}」"
                         st.rerun()
-            elif course_skills:
-                st.success("该课程的技能点已全部关联到本任务")
-            else:
-                st.warning("该课程暂无技能点，请先到「技能库」添加")
 
-            # 编辑某一条标准的文本与权重
-            if items:
-                st.markdown("**编辑评价标准**")
-                edit_opts = {it["skill_name"]: it for it in items}
-                sel_name = st.selectbox("选择技能点", list(edit_opts.keys()),
-                                        key=f"rubric_edit_{tid}")
-                it = edit_opts[sel_name]
-                crit_val = st.text_area("评价标准（可手动修改或 AI 生成）",
-                                        value=it["criteria"], height=200,
-                                        key=f"rubric_crit_{it['id']}")
-                w_val = st.number_input("权重", min_value=0.1, max_value=10.0,
-                                        value=float(it["weight"]), step=0.1,
-                                        key=f"rubric_w_{it['id']}")
-                e1, e2, e3 = st.columns(3)
-                with e1:
-                    if st.button("💾 保存修改", key=f"rubric_save_{it['id']}"):
-                        db.update_rubric_item(it["id"], crit_val, w_val)
+            # 编辑某个维度
+            if dims:
+                st.markdown("**编辑评分维度**")
+                dim_opts = {f"{i + 1}. {d['name']}（{d['max_score']:g} 分）": d
+                            for i, d in enumerate(dims)}
+                sel = st.selectbox("选择维度", list(dim_opts.keys()), key=f"dim_sel_{tid}")
+                d = dim_opts[sel]
+                ids = [s["id"] for s in course_skills]
+                name_by_id = {s["id"]: f"{s['name']}（{s['category'] or '未分类'}）"
+                              for s in course_skills}
+                e1c, e2c = st.columns([3, 1])
+                new_name = e1c.text_input("维度名称", value=d["name"], key=f"dim_name_{d['id']}")
+                new_max = e2c.number_input("分值", min_value=1.0, max_value=100.0,
+                                           value=float(d["max_score"]), step=1.0,
+                                           key=f"dim_max_{d['id']}")
+                new_points = st.text_area("评分要点", value=d["points"] or "", height=200,
+                                          key=f"dim_points_{d['id']}")
+                picked = st.multiselect(
+                    "关联技能点（可多选）", ids,
+                    default=[i for i in d["skill_ids"] if i in ids],
+                    format_func=lambda x: name_by_id.get(x, str(x)),
+                    key=f"dim_skills_{d['id']}",
+                )
+                b1, b2, b3 = st.columns(3)
+                if b1.button("💾 保存修改", key=f"dim_save_{d['id']}"):
+                    if not new_name.strip() or not picked:
+                        st.error("维度名称与关联技能点不能为空")
+                    else:
+                        db.update_dimension(d["id"], new_name, new_max, new_points, picked)
                         db.apply_rubric_to_task(tid, rubric["id"])
-                        st.session_state["task_detail_flash"] = (
-                            f"「{it['skill_name']}」的评价标准已保存")
+                        st.session_state["task_detail_flash"] = f"评分维度「{new_name.strip()}」已保存"
                         st.rerun()
-                with e2:
-                    if st.button("🤖 AI 生成", key=f"rubric_ai_{it['id']}"):
-                        with st.spinner("AI 正在生成评价标准..."):
-                            new_crit = ai_service.generate_criteria(
-                                it["skill_name"], it["skill_desc"] or "",
-                                task["title"], task["description"],
-                            )
-                        db.update_rubric_item(it["id"], new_crit, w_val)
-                        db.apply_rubric_to_task(tid, rubric["id"])
-                        st.session_state["task_detail_flash"] = (
-                            f"「{it['skill_name']}」的评价标准已生成")
-                        st.rerun()
-                with e3:
-                    if st.button("🗑️ 移除", key=f"rubric_del_{it['id']}"):
-                        db.delete_rubric_item(it["id"])
-                        db.remove_task_skill(tid, it["skill_id"])
-                        st.session_state["task_detail_flash"] = f"已移除「{it['skill_name']}」"
-                        st.rerun()
+                if b2.button("🤖 AI 生成评分要点", key=f"dim_ai_{d['id']}"):
+                    with st.spinner("AI 正在生成评分要点..."):
+                        text = ai_service.generate_dimension_points(
+                            new_name or d["name"], new_max,
+                            [name_by_id.get(i, "") for i in picked],
+                            task["title"], task["description"] or "",
+                        )
+                    db.update_dimension(d["id"], new_name or d["name"], new_max, text, picked)
+                    db.apply_rubric_to_task(tid, rubric["id"])
+                    st.session_state["task_detail_flash"] = "评分要点已生成"
+                    st.rerun()
+                if b3.button("🗑️ 删除该维度", key=f"dim_del_{d['id']}"):
+                    db.delete_dimension(d["id"])
+                    db.apply_rubric_to_task(tid, rubric["id"])
+                    st.session_state["task_detail_flash"] = f"已删除维度「{d['name']}」"
+                    st.rerun()
 
             st.divider()
             del_ok = st.checkbox("确认删除本任务的评分标准（已产生的评价记录保留）",
@@ -1158,6 +1173,8 @@ def render_work_panel(tid, task):
                         st.text(content_text[:2000])
 
                 task_skills = db.get_task_skills(tid)
+                rubric = db.get_rubric_by_task(tid)
+                dims = db.get_dimensions(rubric["id"]) if rubric else []
 
                 col1, col2 = st.columns(2)
                 with col1:
@@ -1168,7 +1185,7 @@ def render_work_panel(tid, task):
                             st.success(f"AI 评分完成，共 {len(results)} 个技能点")
                             st.rerun()
                         else:
-                            st.warning("该任务未关联技能点，无法评分")
+                            st.warning("该任务未关联技能点或评分维度，无法评分")
                 with col2:
                     if st.button("🗑️ 清除评价", key=f"clear_{s['id']}"):
                         db.delete_evaluations_by_submission(s["id"])
@@ -1179,39 +1196,74 @@ def render_work_panel(tid, task):
                 existing_evals = db.get_evaluations_by_submission(s["id"])
                 eval_map = {e["skill_id"]: e for e in existing_evals}
 
-                with st.form(f"grade_form_{s['id']}"):
-                    skill_scores = {}
-                    skill_comments = {}
-                    for ts in task_skills:
-                        sid_skill = ts["skill_id"]
-                        existing = eval_map.get(sid_skill)
-                        default_score = existing["score"] if existing else 0.0
-                        default_comment = existing["comment"] if existing else ""
-                        evaluator_tag = f"（{existing['evaluator']}评）" if existing else ""
-
-                        st.markdown(f"**{ts['skill_name']}** {evaluator_tag}")
-                        if ts["criteria"]:
-                            with st.expander("查看评价标准", expanded=False):
-                                st.text(ts["criteria"])
-                        c1, c2 = st.columns([1, 3])
-                        with c1:
-                            score = st.slider(
-                                "评分", float(SCORE_MIN), float(SCORE_MAX), 
-                                float(default_score),
-                                key=f"score_{s['id']}_{sid_skill}",
+                if dims:
+                    dim_eval_map = {d["dimension_id"]: d for d in db.get_dimension_scores(s["id"])}
+                    with st.form(f"grade_form_{s['id']}"):
+                        dim_scores = {}
+                        for d in dims:
+                            existing = dim_eval_map.get(d["id"])
+                            default_score = existing["score"] if existing else 0.0
+                            default_comment = existing["comment"] if existing else ""
+                            tag = f"（{existing['evaluator']}评）" if existing else ""
+                            st.markdown(
+                                f"**{d['name']}**（满分 {d['max_score']:g} 分）{tag}　"
+                                f"关联技能点：{'、'.join(d['skill_names']) or '—'}"
                             )
-                            skill_scores[sid_skill] = score
-                        with c2:
-                            comment = st.text_area(
-                                "评语", value=default_comment, height=80,
-                                key=f"comment_{s['id']}_{sid_skill}",
-                            )
-                            skill_comments[sid_skill] = comment
+                            if d["points"]:
+                                with st.expander("查看评分要点", expanded=False):
+                                    st.text(d["points"])
+                            c1, c2 = st.columns([1, 3])
+                            with c1:
+                                score = st.slider(
+                                    "得分", 0.0, float(d["max_score"]),
+                                    min(float(default_score), float(d["max_score"])),
+                                    step=0.5, key=f"dim_score_{s['id']}_{d['id']}",
+                                )
+                            with c2:
+                                comment = st.text_area(
+                                    "评语", value=default_comment, height=80,
+                                    key=f"dim_comment_{s['id']}_{d['id']}",
+                                )
+                            dim_scores[d["id"]] = (score, comment)
+                        st.caption("保存后按各维度得分率自动折算所关联技能点的百分制得分。")
+                        if st.form_submit_button("💾 保存教师评分", use_container_width=True):
+                            evaluation.save_dimension_grading(s["id"], dim_scores)
+                            st.success("教师评分已保存")
+                            st.rerun()
+                else:
+                    with st.form(f"grade_form_{s['id']}"):
+                        skill_scores = {}
+                        skill_comments = {}
+                        for ts in task_skills:
+                            sid_skill = ts["skill_id"]
+                            existing = eval_map.get(sid_skill)
+                            default_score = existing["score"] if existing else 0.0
+                            default_comment = existing["comment"] if existing else ""
+                            evaluator_tag = f"（{existing['evaluator']}评）" if existing else ""
 
-                    if st.form_submit_button("💾 保存教师评分", use_container_width=True):
-                        evaluation.save_teacher_grading(s["id"], skill_scores, skill_comments)
-                        st.success("教师评分已保存")
-                        st.rerun()
+                            st.markdown(f"**{ts['skill_name']}** {evaluator_tag}")
+                            if ts["criteria"]:
+                                with st.expander("查看评价标准", expanded=False):
+                                    st.text(ts["criteria"])
+                            c1, c2 = st.columns([1, 3])
+                            with c1:
+                                score = st.slider(
+                                    "评分", float(SCORE_MIN), float(SCORE_MAX),
+                                    float(default_score),
+                                    key=f"score_{s['id']}_{sid_skill}",
+                                )
+                                skill_scores[sid_skill] = score
+                            with c2:
+                                comment = st.text_area(
+                                    "评语", value=default_comment, height=80,
+                                    key=f"comment_{s['id']}_{sid_skill}",
+                                )
+                                skill_comments[sid_skill] = comment
+
+                        if st.form_submit_button("💾 保存教师评分", use_container_width=True):
+                            evaluation.save_teacher_grading(s["id"], skill_scores, skill_comments)
+                            st.success("教师评分已保存")
+                            st.rerun()
 
                 # 综合结果
                 if existing_evals:
@@ -1918,14 +1970,26 @@ def render_student_tasks():
             if (t.get("target_class") or "") or (t.get("target_group") or ""):
                 st.caption(f"发布范围：{task_range_text(t)}")
 
-            # 关联技能点
-            task_skills = db.get_task_skills(t["id"])
-            if task_skills:
-                st.write("**评价技能点**：")
-                for ts in task_skills:
-                    st.write(f"  - {ts['skill_name']}")
-                    with st.expander("查看评价标准", expanded=False):
-                        st.text(ts["criteria"] or "暂无评价标准")
+            # 评分标准：优先按维度展示
+            rubric = db.get_rubric_by_task(t["id"])
+            dims = db.get_dimensions(rubric["id"]) if rubric else []
+            if dims:
+                total = sum(float(d["max_score"] or 0) for d in dims)
+                st.write(f"**评分标准**（{len(dims)} 个维度，合计 {total:g} 分）：")
+                for i, d in enumerate(dims):
+                    st.write(f"  - 维度{i + 1}　{d['name']}（{d['max_score']:g} 分）"
+                             f"｜技能点：{'、'.join(d['skill_names']) or '—'}")
+                    if d["points"]:
+                        with st.expander("查看评分要点", expanded=False):
+                            st.text(d["points"])
+            else:
+                task_skills = db.get_task_skills(t["id"])
+                if task_skills:
+                    st.write("**评价技能点**：")
+                    for ts in task_skills:
+                        st.write(f"  - {ts['skill_name']}")
+                        with st.expander("查看评价标准", expanded=False):
+                            st.text(ts["criteria"] or "暂无评价标准")
 
             st.divider()
             mode = t["eval_mode"]
@@ -1973,6 +2037,15 @@ def render_student_tasks():
                     for e in evals:
                         with st.expander(f"{e['skill_name']}：{e['score']}分（{e['evaluator']}评）"):
                             st.write(e["comment"])
+                    dim_rows = db.get_dimension_scores(existing["id"])
+                    if dim_rows:
+                        with st.expander("评分维度明细"):
+                            st.dataframe(pd.DataFrame([{
+                                "评分维度": r["dimension_name"],
+                                "得分": r["score"],
+                                "满分": r["max_score"],
+                                "评语": r["comment"] or "—",
+                            } for r in dim_rows]), use_container_width=True, hide_index=True)
                     with st.expander("掌握度分析"):
                         st.write(overall["mastery"])
                 else:

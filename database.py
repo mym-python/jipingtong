@@ -203,6 +203,48 @@ def init_db():
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_rubric_items "
               "ON rubric_items(rubric_id, skill_id)")
 
+    # 评分维度：维度名称、分值、评分要点
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS rubric_dimensions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rubric_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            max_score REAL DEFAULT 10,
+            points TEXT DEFAULT '',
+            sort_order INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (rubric_id) REFERENCES rubrics(id) ON DELETE CASCADE
+        )
+    """)
+    # 评分维度关联的技能点（一个维度可关联多个）
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS rubric_dimension_skills (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dimension_id INTEGER NOT NULL,
+            skill_id INTEGER NOT NULL,
+            FOREIGN KEY (dimension_id) REFERENCES rubric_dimensions(id) ON DELETE CASCADE,
+            FOREIGN KEY (skill_id) REFERENCES skills(id)
+        )
+    """)
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_dimension_skills "
+              "ON rubric_dimension_skills(dimension_id, skill_id)")
+    # 维度评分记录（按维度给分，再折算技能点掌握度）
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS dimension_evaluations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id INTEGER NOT NULL,
+            dimension_id INTEGER NOT NULL,
+            evaluator TEXT NOT NULL CHECK(evaluator IN ('ai','teacher')),
+            score REAL NOT NULL,
+            comment TEXT DEFAULT '',
+            evaluated_at TEXT NOT NULL,
+            FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
+            FOREIGN KEY (dimension_id) REFERENCES rubric_dimensions(id) ON DELETE CASCADE
+        )
+    """)
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_dimension_eval "
+              "ON dimension_evaluations(submission_id, dimension_id)")
+
     # 成绩分析：导入的成绩数据集
     c.execute("""
         CREATE TABLE IF NOT EXISTS quality_scores (
@@ -243,6 +285,7 @@ def init_db():
     _ensure_column(conn, "tasks", "course_id", "INTEGER")
     _ensure_column(conn, "tasks", "rubric_id", "INTEGER")
     _ensure_column(conn, "rubrics", "task_id", "INTEGER")
+    _migrate_items_to_dimensions(conn)
 
     # ---------- 数据一致性修复（可重复执行） ----------
     # 1) 同一任务重复关联同一技能点会重复评分、重复计入档案：保留最早一条
@@ -282,6 +325,41 @@ def _ensure_column(conn, table, column, declaration):
     cols = dbcompat.table_columns(conn, table)
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def _migrate_items_to_dimensions(conn):
+    """把旧的“技能点-标准文本”条目迁移为评分维度（每标准仅执行一次）"""
+    items = conn.execute(
+        "SELECT id, rubric_id, skill_id, criteria, weight FROM rubric_items ORDER BY id"
+    ).fetchall()
+    grouped = {}
+    for it in items:
+        grouped.setdefault(it["rubric_id"], []).append(it)
+
+    for rid, rows in grouped.items():
+        exists = conn.execute(
+            "SELECT COUNT(*) FROM rubric_dimensions WHERE rubric_id=?", (rid,)
+        ).fetchone()[0]
+        if exists:
+            continue
+        total = sum((r["weight"] or 0) for r in rows) or len(rows) or 1
+        for idx, r in enumerate(rows):
+            skill = conn.execute(
+                "SELECT name FROM skills WHERE id=?", (r["skill_id"],)
+            ).fetchone()
+            name = skill["name"] if skill else f"维度{idx + 1}"
+            max_score = round(100 * (r["weight"] or 1) / total, 1)
+            max_score = max(1.0, min(100.0, max_score))
+            cur = conn.execute(
+                "INSERT INTO rubric_dimensions(rubric_id,name,max_score,points,sort_order,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (rid, name, max_score, r["criteria"] or "", idx,
+                 datetime.now().isoformat())
+            )
+            conn.execute(
+                "INSERT INTO rubric_dimension_skills(dimension_id,skill_id) VALUES(?,?)",
+                (cur.lastrowid, r["skill_id"])
+            )
 
 
 def hash_password(pwd: str) -> str:
@@ -915,14 +993,34 @@ def delete_rubric_item(item_id):
 
 
 def apply_rubric_to_task(task_id, rubric_id):
-    """把评分标准条目写入任务技能点（标准与权重同步），并记录任务所用标准"""
-    items = get_rubric_items(rubric_id)
-    keep = {it["skill_id"] for it in items}
-    for it in items:
-        add_task_skill(task_id, it["skill_id"], it["criteria"], it["weight"])
+    """把评分维度关联的技能点写入任务，并记录任务所用标准"""
+    dims = get_dimensions(rubric_id)
+    if not dims:
+        # 兼容仅有旧版条目的标准
+        items = get_rubric_items(rubric_id)
+        for it in items:
+            add_task_skill(task_id, it["skill_id"], it["criteria"], it["weight"])
+        _sync_task_rubric(task_id, rubric_id, {it["skill_id"] for it in items})
+        return len(items)
 
+    keep = set()
+    text_map = {}
+    for d in dims:
+        keep.update(d["skill_ids"])
+        pts = (d["points"] or "").strip()
+        label = f"【{d['name']}】{pts}" if pts else f"【{d['name']}】"
+        for sid in d["skill_ids"]:
+            text_map.setdefault(sid, []).append(label)
+    for sid, texts in text_map.items():
+        add_task_skill(task_id, sid, "\n".join(texts), 1.0)
+
+    _sync_task_rubric(task_id, rubric_id, keep)
+    return len(keep)
+
+
+def _sync_task_rubric(task_id, rubric_id, keep):
+    """按标准清理任务中多余且尚未产生评价的技能点关联"""
     conn = get_conn()
-    # 清理不在标准中、且尚无评价记录的旧关联，保证技能点以标准为准
     rows = conn.execute(
         "SELECT ts.id, ts.skill_id FROM task_skills ts WHERE ts.task_id=?", (task_id,)
     ).fetchall()
@@ -939,11 +1037,122 @@ def apply_rubric_to_task(task_id, rubric_id):
         ).fetchone()[0]
         if not used and not final_used:
             conn.execute("DELETE FROM task_skills WHERE id=?", (r["id"],))
-
     conn.execute("UPDATE tasks SET rubric_id=? WHERE id=?", (rubric_id, task_id))
     conn.commit()
     conn.close()
-    return len(items)
+
+
+# ===================== 评分维度 =====================
+def add_dimension(rubric_id, name, max_score, points="", skill_ids=None):
+    """新增评分维度并关联一个或多个技能点"""
+    conn = get_conn()
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order),0)+1 FROM rubric_dimensions WHERE rubric_id=?",
+        (rubric_id,)
+    ).fetchone()[0]
+    cur = conn.execute(
+        "INSERT INTO rubric_dimensions(rubric_id,name,max_score,points,sort_order,created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (rubric_id, name.strip(), float(max_score), (points or "").strip(), order,
+         datetime.now().isoformat())
+    )
+    did = cur.lastrowid
+    for sid in (skill_ids or []):
+        conn.execute(
+            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id) VALUES(?,?) "
+            "ON CONFLICT(dimension_id,skill_id) DO NOTHING", (did, sid)
+        )
+    conn.commit()
+    conn.close()
+    return did
+
+
+def update_dimension(dim_id, name, max_score, points="", skill_ids=None):
+    """修改维度信息，并整体重置其关联技能点"""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE rubric_dimensions SET name=?, max_score=?, points=? WHERE id=?",
+        (name.strip(), float(max_score), (points or "").strip(), dim_id)
+    )
+    conn.execute("DELETE FROM rubric_dimension_skills WHERE dimension_id=?", (dim_id,))
+    for sid in (skill_ids or []):
+        conn.execute(
+            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id) VALUES(?,?) "
+            "ON CONFLICT(dimension_id,skill_id) DO NOTHING", (dim_id, sid)
+        )
+    conn.commit()
+    conn.close()
+
+
+def delete_dimension(dim_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM rubric_dimensions WHERE id=?", (dim_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_dimensions(rubric_id):
+    """标准下的全部维度（含关联技能点 id 与名称）"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM rubric_dimensions WHERE rubric_id=? ORDER BY sort_order, id",
+        (rubric_id,)
+    ).fetchall()
+    links = conn.execute(
+        "SELECT ds.dimension_id, ds.skill_id, s.name AS skill_name "
+        "FROM rubric_dimension_skills ds JOIN skills s ON ds.skill_id = s.id "
+        "WHERE ds.dimension_id IN (SELECT id FROM rubric_dimensions WHERE rubric_id=?) "
+        "ORDER BY ds.id", (rubric_id,)
+    ).fetchall()
+    conn.close()
+    by_dim = {}
+    for l in links:
+        by_dim.setdefault(l["dimension_id"], []).append(l)
+    out = []
+    for r in rows:
+        d = dict(r)
+        items = by_dim.get(r["id"], [])
+        d["skill_ids"] = [i["skill_id"] for i in items]
+        d["skill_names"] = [i["skill_name"] for i in items]
+        out.append(d)
+    return out
+
+
+def get_dimension(dim_id):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM rubric_dimensions WHERE id=?", (dim_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def save_dimension_scores(submission_id, scores, evaluator="teacher"):
+    """保存某次提交的维度得分（覆盖旧记录）
+    scores: {dimension_id: (score, comment)}
+    """
+    conn = get_conn()
+    conn.execute("DELETE FROM dimension_evaluations WHERE submission_id=?", (submission_id,))
+    now = datetime.now().isoformat()
+    for did, val in scores.items():
+        score, comment = val if isinstance(val, (tuple, list)) else (val, "")
+        conn.execute(
+            "INSERT INTO dimension_evaluations(submission_id,dimension_id,evaluator,score,comment,evaluated_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (submission_id, did, evaluator, float(score), comment or "", now)
+        )
+    conn.commit()
+    conn.close()
+
+
+def get_dimension_scores(submission_id):
+    """维度得分明细"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT de.*, d.name AS dimension_name, d.max_score, d.points "
+        "FROM dimension_evaluations de JOIN rubric_dimensions d ON de.dimension_id = d.id "
+        "WHERE de.submission_id=? ORDER BY d.sort_order, d.id", (submission_id,)
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 # ===================== 任务附件 =====================

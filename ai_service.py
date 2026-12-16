@@ -59,6 +59,100 @@ def generate_criteria(skill_name: str, skill_desc: str, task_title: str, task_de
         return f"[AI 生成失败：{str(e)}]\n\n{_fallback_criteria(skill_name, skill_desc)}"
 
 
+def generate_dimension_points(dimension: str, max_score: float, skill_names=None,
+                              task_title: str = "", task_desc: str = "") -> str:
+    """按评分维度生成评分要点（观察点、达标表现、扣分情形）"""
+    client = _get_client()
+    skills = "、".join(skill_names or []) or "未指定"
+    if client is None:
+        return _fallback_dimension_points(dimension, max_score, skills)
+
+    prompt = f"""你是一位高职教育评价专家。请为一个评分维度编写可直接使用的评分要点。
+
+评分维度：{dimension}
+维度分值：{max_score} 分（满分，非百分制换算）
+关联技能点：{skills}
+所属任务：{task_title}
+任务说明：{task_desc}
+
+要求：
+1. 列出 3—5 条可观察、可测量的评分要点，每条给出建议分值，合计等于 {max_score} 分
+2. 每条写明"达标表现"与"扣分情形"
+3. 紧扣关联技能点，能据此判断技能掌握程度
+4. 语言简洁，直接输出要点文本，不要标题和多余解释
+
+输出示例：
+1. 要点名称（建议 X 分）：达标表现为……；出现……扣分。"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.6,
+            max_tokens=800,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        return f"[AI 生成失败：{str(e)}]\n\n{_fallback_dimension_points(dimension, max_score, skills)}"
+
+
+def _fallback_dimension_points(dimension: str, max_score: float, skills: str) -> str:
+    a = round(max_score * 0.4, 1)
+    b = round(max_score * 0.35, 1)
+    c = round(max_score - a - b, 1)
+    return (f"1. 完成度（{a} 分）：任务要求的功能/内容全部完成，缺失一项按比例扣分。\n"
+            f"2. 正确性（{b} 分）：结果准确、无明显错误，出现错误按严重程度扣分。\n"
+            f"3. 规范性（{c} 分）：符合操作规范与职业素养要求，如命名、注释、格式等。")
+
+
+def ai_grade_dimension(dimension: str, points: str, max_score: float,
+                       work_content: str, file_name: str = "") -> dict:
+    """按单个评分维度给分，分数范围 0—max_score"""
+    client = _get_client()
+    if client is None:
+        return {"score": 0, "comment": "[AI 服务未配置，请教师手动评分]"}
+
+    content_preview = (work_content or "")[:3000]
+    prompt = f"""你是一位严格公正的高职实操评价教师。请按以下评分维度给分。
+
+评分维度：{dimension}（满分 {max_score} 分）
+评分要点：
+{points}
+
+学生作品文件：{file_name}
+学生作品内容：
+{content_preview}
+
+请严格按照评分要点打分，输出 JSON：
+{{"score": 分数(0-{max_score}之间的数字), "comment": "该维度的简要评语，指出依据与不足"}}
+
+只输出 JSON，不要其他内容。"""
+
+    try:
+        resp = client.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=600,
+            response_format={"type": "json_object"},
+        )
+        text = resp.choices[0].message.content.strip()
+        try:
+            result = json.loads(text)
+            score = float(result.get("score", 0))
+            comment = str(result.get("comment", ""))
+        except json.JSONDecodeError:
+            import re
+            m = re.search(r'"score"\s*:\s*(\d+\.?\d*)', text)
+            c = re.search(r'"comment"\s*:\s*"([^"]*)"', text)
+            score = float(m.group(1)) if m else 0
+            comment = c.group(1) if c else text
+        score = max(0.0, min(float(max_score), score))
+        return {"score": round(score, 1), "comment": comment}
+    except Exception as e:
+        return {"score": 0, "comment": f"[AI 评分失败：{str(e)}]"}
+
+
 def _fallback_criteria(skill_name: str, skill_desc: str) -> str:
     """AI 不可用时的兜底评价标准模板"""
     return f"""【{skill_name}】评价标准（系统默认模板，请教师根据实际情况调整）

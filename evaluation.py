@@ -54,10 +54,70 @@ def parse_work_file(file_data, file_name: str) -> str:
         return f"[文件解析失败：{str(e)}]"
 
 
+def _load_work_content(submission) -> str:
+    """读取作品文本：优先数据库原始文件，兼容本地文件路径与粘贴文本"""
+    work_content = ""
+    file_bytes = db.get_submission_file(submission["id"])
+    if file_bytes:
+        work_content = parse_work_file(file_bytes, submission["file_name"])
+    elif submission["file_path"] and os.path.exists(submission["file_path"]):
+        work_content = parse_work_file(submission["file_path"], submission["file_name"])
+    if submission["content_text"]:
+        work_content = (work_content + "\n" + submission["content_text"]).strip()
+    return work_content
+
+
+def _task_dimensions(task_id):
+    rubric = db.get_rubric_by_task(task_id)
+    return db.get_dimensions(rubric["id"]) if rubric else []
+
+
+def _write_skill_evaluations(submission_id, evaluator):
+    """按维度得分折算技能点百分制得分，写入技能点评价（覆盖旧记录）"""
+    submission = db.get_submission(submission_id)
+    if not submission:
+        return []
+    rubric = db.get_rubric_by_task(submission["task_id"])
+    if not rubric:
+        return []
+    dims = {d["id"]: d for d in db.get_dimensions(rubric["id"])}
+    scores = db.get_dimension_scores(submission_id)
+    if not scores:
+        return []
+
+    agg = {}
+    for s in scores:
+        d = dims.get(s["dimension_id"])
+        if not d:
+            continue
+        for sid in d["skill_ids"]:
+            a = agg.setdefault(sid, {"earned": 0.0, "max": 0.0, "notes": []})
+            a["earned"] += s["score"]
+            a["max"] += s["max_score"] or 0
+            a["notes"].append(f"{d['name']}{s['score']:g}/{s['max_score']:g}")
+
+    db.delete_evaluations_by_submission(submission_id)
+    for sid, a in agg.items():
+        score = 100 * a["earned"] / a["max"] if a["max"] else 0
+        db.create_evaluation(
+            submission_id=submission_id, skill_id=sid, evaluator=evaluator,
+            score=round(score, 1), comment="维度得分：" + "；".join(a["notes"]),
+        )
+    return db.get_evaluations_by_submission(submission_id)
+
+
+def save_dimension_grading(submission_id: int, dim_scores: dict):
+    """保存教师按维度的评分，并折算为技能点得分
+    dim_scores: {dimension_id: (score, comment)}
+    """
+    db.save_dimension_scores(submission_id, dim_scores, evaluator="teacher")
+    return _write_skill_evaluations(submission_id, "teacher")
+
+
 def run_ai_grading(submission_id: int) -> list:
     """
     对指定提交执行 AI 自动评分
-    遍历该任务关联的所有技能点，逐一调用 AI 评分
+    有评分维度时按维度打分并折算技能点；否则沿用按技能点评分
     返回评价结果列表
     """
     submission = db.get_submission(submission_id)
@@ -65,19 +125,26 @@ def run_ai_grading(submission_id: int) -> list:
         return []
 
     task_id = submission["task_id"]
+    work_content = _load_work_content(submission)
+
+    dims = _task_dimensions(task_id)
+    if dims:
+        dim_scores = {}
+        for d in dims:
+            r = ai_service.ai_grade_dimension(
+                dimension=d["name"], points=d["points"] or "按任务要求完成度评分",
+                max_score=d["max_score"], work_content=work_content,
+                file_name=submission["file_name"],
+            )
+            dim_scores[d["id"]] = (r["score"], r["comment"])
+        db.save_dimension_scores(submission_id, dim_scores, evaluator="ai")
+        evals = _write_skill_evaluations(submission_id, "ai")
+        return [{"skill_name": e["skill_name"], "score": e["score"], "comment": e["comment"]}
+                for e in evals]
+
     task_skills = db.get_task_skills(task_id)
     if not task_skills:
         return []
-
-    # 解析作品内容：优先取数据库中的原始文件，兼容早期的本地文件路径
-    work_content = ""
-    file_bytes = db.get_submission_file(submission_id)
-    if file_bytes:
-        work_content = parse_work_file(file_bytes, submission["file_name"])
-    elif submission["file_path"] and os.path.exists(submission["file_path"]):
-        work_content = parse_work_file(submission["file_path"], submission["file_name"])
-    if submission["content_text"]:
-        work_content = (work_content + "\n" + submission["content_text"]).strip()
 
     # 清除已有 AI 评价（保留教师评价）
     conn = db.get_conn()
