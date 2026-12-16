@@ -75,51 +75,78 @@ def _task_dimensions(task_id):
     return db.get_dimensions(rubric["id"]) if rubric else []
 
 
-def _write_skill_evaluations(submission_id, evaluator):
-    """按维度得分折算技能点百分制得分，写入技能点评价（覆盖旧记录）"""
+def _rubric_items(task_id):
+    """返回 (维度列表, 评分项列表)
+    每个评分项 = 某维度下的一个技能点，max_points 为该技能点在本维度的分值
+    """
+    rubric = db.get_rubric_by_task(task_id)
+    if not rubric:
+        return [], []
+    dims = db.get_dimensions(rubric["id"])
+    items = []
+    for d in dims:
+        name_by_id = dict(zip(d["skill_ids"], d["skill_names"]))
+        for sid, w in d["skill_weights"].items():
+            items.append({
+                "dimension": d,
+                "skill_id": sid,
+                "skill_name": name_by_id.get(sid, ""),
+                "max_points": round(float(d["max_score"]) * float(w), 3),
+            })
+    return dims, items
+
+
+def item_key(dimension_id, skill_id):
+    """评分项的字符串键：维度:技能点"""
+    return f"{dimension_id}:{skill_id}"
+
+
+def save_skill_point_grading(submission_id, point_scores, comments=None, evaluator="teacher"):
+    """按技能点分值保存评分
+    point_scores: {"维度id:技能id": 得分(该技能点在本维度的分值)}
+    维度得分 = 维度下所有技能点得分之和；技能点百分制得分 = 得分/分值×100
+    """
     submission = db.get_submission(submission_id)
     if not submission:
         return []
-    rubric = db.get_rubric_by_task(submission["task_id"])
-    if not rubric:
+    dims, items = _rubric_items(submission["task_id"])
+    if not items:
         return []
-    dims = {d["id"]: d for d in db.get_dimensions(rubric["id"])}
-    scores = db.get_dimension_scores(submission_id)
-    if not scores:
-        return []
-
-    agg = {}
-    for s in scores:
-        d = dims.get(s["dimension_id"])
-        if not d:
-            continue
-        for sid, w in d["skill_weights"].items():
-            a = agg.setdefault(sid, {"earned": 0.0, "max": 0.0, "notes": []})
-            a["earned"] += s["score"] * w
-            a["max"] += (s["max_score"] or 0) * w
-            tag = f"×{w:g}" if abs(w - 1.0) > 1e-9 else ""
-            note = f"{d['name']} {s['score']:g}/{s['max_score']:g}{tag}"
-            cm = (s.get("comment") or "").strip()
-            if cm:
-                note += f"：{cm[:80]}"
-            a["notes"].append(note)
-
+    comments = comments or {}
     db.delete_evaluations_by_submission(submission_id)
-    for sid, a in agg.items():
-        score = 100 * a["earned"] / a["max"] if a["max"] else 0
-        db.create_evaluation(
-            submission_id=submission_id, skill_id=sid, evaluator=evaluator,
-            score=round(score, 1), comment="维度得分：" + "；".join(a["notes"]),
-        )
-    return db.get_evaluations_by_submission(submission_id)
 
+    dim_totals = {}
+    skill_agg = {}
+    for it in items:
+        d = it["dimension"]
+        key = item_key(d["id"], it["skill_id"])
+        maxp = it["max_points"]
+        pts = float(point_scores.get(key, 0.0))
+        pts = max(0.0, min(maxp, pts))
+        cm = comments.get(key, "")
+        dim_totals[d["id"]] = dim_totals.get(d["id"], 0.0) + pts
+        agg = skill_agg.setdefault(it["skill_id"], {"earned": 0.0, "max": 0.0, "notes": []})
+        agg["earned"] += pts
+        agg["max"] += maxp
+        agg["notes"].append(f"{d['name']} {pts:g}/{maxp:g}" + (f"：{cm}" if cm else ""))
 
-def save_dimension_grading(submission_id: int, dim_scores: dict):
-    """保存教师按维度的评分，并折算为技能点得分
-    dim_scores: {dimension_id: (score, comment)}
-    """
-    db.save_dimension_scores(submission_id, dim_scores, evaluator="teacher")
-    return _write_skill_evaluations(submission_id, "teacher")
+    name_by_id = {it["skill_id"]: it["skill_name"] for it in items}
+    results = []
+    for skill_id, a in skill_agg.items():
+        pct = round(100 * a["earned"] / a["max"], 1) if a["max"] else 0.0
+        comment = "；".join(a["notes"])
+        db.create_evaluation(submission_id=submission_id, skill_id=skill_id,
+                             evaluator=evaluator, score=pct, comment=comment)
+        results.append({"skill_name": name_by_id.get(skill_id, ""), "score": pct,
+                        "points": round(a["earned"], 2),
+                        "max_points": round(a["max"], 2), "comment": comment})
+
+    db.save_dimension_scores(
+        submission_id,
+        {did: (round(total, 2), "") for did, total in dim_totals.items()},
+        evaluator=evaluator,
+    )
+    return results
 
 
 def run_ai_grading(submission_id: int) -> list:
@@ -135,20 +162,25 @@ def run_ai_grading(submission_id: int) -> list:
     task_id = submission["task_id"]
     work_content = _load_work_content(submission)
 
-    dims = _task_dimensions(task_id)
-    if dims:
-        dim_scores = {}
-        for d in dims:
-            r = ai_service.ai_grade_dimension(
-                dimension=d["name"], points=d["points"] or "按任务要求完成度评分",
-                max_score=d["max_score"], work_content=work_content,
+    dims, items = _rubric_items(task_id)
+    if items:
+        scores, comments = {}, {}
+        for it in items:
+            d = it["dimension"]
+            r = ai_service.ai_grade_skill(
+                skill_name=it["skill_name"],
+                dimension=d["name"],
+                points=d["points"] or "",
+                max_points=it["max_points"],
+                work_content=work_content,
                 file_name=submission["file_name"],
             )
-            dim_scores[d["id"]] = (r["score"], r["comment"])
-        db.save_dimension_scores(submission_id, dim_scores, evaluator="ai")
-        evals = _write_skill_evaluations(submission_id, "ai")
-        return [{"skill_name": e["skill_name"], "score": e["score"], "comment": e["comment"]}
-                for e in evals]
+            key = item_key(d["id"], it["skill_id"])
+            scores[key] = r["score"]
+            comments[key] = r["comment"]
+        return save_skill_point_grading(submission_id, scores, comments, evaluator="ai")
+    if dims:
+        return []
 
     task_skills = db.get_task_skills(task_id)
     if not task_skills:
@@ -217,7 +249,18 @@ def get_submission_overall(submission_id: int) -> dict:
         return {"skills": [], "overall_score": 0, "mastery": "暂无评价"}
 
     skill_scores = [{"skill_name": e["skill_name"], "score": e["score"]} for e in evaluations]
-    overall = sum(e["score"] for e in evaluations) / len(evaluations) if evaluations else 0
+    submission = db.get_submission(submission_id)
+    alloc = {}
+    if submission:
+        _, items = _rubric_items(submission["task_id"])
+        for it in items:
+            alloc[it["skill_id"]] = alloc.get(it["skill_id"], 0.0) + it["max_points"]
+    if alloc:
+        num = sum(e["score"] / 100 * alloc.get(e["skill_id"], 0.0) for e in evaluations)
+        den = sum(alloc.get(e["skill_id"], 0.0) for e in evaluations)
+        overall = 100 * num / den if den else 0
+    else:
+        overall = sum(e["score"] for e in evaluations) / len(evaluations)
     mastery = ai_service.summarize_mastery(skill_scores)
 
     return {

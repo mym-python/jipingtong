@@ -1261,75 +1261,50 @@ def render_work_panel(tid, task):
                 eval_map = {e["skill_id"]: e for e in _evals}
 
                 if dims:
-                    dim_eval_map = {d["dimension_id"]: d for d in db.get_dimension_scores(s["id"])}
                     with st.form(f"grade_form_{s['id']}"):
-                        dim_scores = {}
+                        point_scores, point_comments = {}, {}
                         for d in dims:
-                            existing = dim_eval_map.get(d["id"])
-                            default_score = float(existing["score"]) if existing else 0.0
-                            default_comment = existing["comment"] if existing else ""
-                            sig = (f"{existing['evaluator']}{existing['score']:g}"
-                                   if existing else "new")
-                            tag = (f"（{'AI' if existing['evaluator'] == 'ai' else '教师'}评）"
-                                   if existing else "")
-                            st.markdown(
-                                f"**{d['name']}**（满分 {d['max_score']:g} 分）{tag}　"
-                                f"关联技能点：{'、'.join(d['skill_names']) or '—'}"
-                            )
+                            name_by_id = dict(zip(d["skill_ids"], d["skill_names"]))
+                            st.markdown(f"**{d['name']}（维度满分 {d['max_score']:g} 分）**")
+                            st.caption("按技能点给分，维度得分自动等于本维度下各技能点得分之和")
                             if d["points"]:
                                 with st.expander("查看评分要点", expanded=False):
                                     st.text(d["points"])
-                            c1, c2 = st.columns([1, 3])
-                            with c1:
-                                score = st.slider(
-                                    "得分", 0.0, float(d["max_score"]),
-                                    min(default_score, float(d["max_score"])),
-                                    step=0.5, key=f"dim_score_{s['id']}_{d['id']}_{sig}",
-                                )
-                            with c2:
-                                comment = st.text_area(
-                                    "评语", value=default_comment, height=80,
-                                    key=f"dim_comment_{s['id']}_{d['id']}_{sig}",
-                                )
-                            dim_scores[d["id"]] = (score, comment)
-                        st.caption("保存后按各维度得分与评语折算所关联技能点的百分制得分。")
-                        if st.form_submit_button("💾 保存教师评分", use_container_width=True):
-                            evaluation.save_dimension_grading(s["id"], dim_scores)
-                            st.success("教师评分已保存")
-                            st.rerun()
-
-                    # 技能点明细：显示折算后的得分与评语，可逐个修改后保存
-                    if task_skills:
-                        st.markdown("**技能点得分与评语**")
-                        st.caption("默认按维度得分自动折算，可针对某个技能点直接修改后单独保存。")
-                        with st.form(f"skill_form_{s['id']}"):
-                            sk_scores, sk_comments = {}, {}
-                            for ts in task_skills:
-                                ev = eval_map.get(ts["skill_id"])
-                                default_score = float(ev["score"]) if ev else 0.0
-                                default_comment = ev["comment"] if ev else ""
+                            dim_total = 0.0
+                            for sid, w in d["skill_weights"].items():
+                                maxp = round(float(d["max_score"]) * float(w), 2)
+                                ev = eval_map.get(sid)
+                                pts = round(float(ev["score"]) / 100 * maxp, 2) if ev else 0.0
+                                pts = min(maxp, max(0.0, pts))
+                                dim_total += pts
                                 sig = (f"{ev['evaluator']}{ev['score']:g}" if ev else "new")
                                 tag = (f"（{'AI' if ev['evaluator'] == 'ai' else '教师'}评）"
                                        if ev else "")
-                                st.markdown(f"**{ts['skill_name']}** {tag}")
+                                st.markdown(f"技能点：{name_by_id.get(sid, '')}"
+                                            f"（本维度分值 {maxp:g} 分）{tag}")
                                 c1, c2 = st.columns([1, 3])
                                 with c1:
-                                    sc = st.slider(
-                                        "得分", float(SCORE_MIN), float(SCORE_MAX),
-                                        min(default_score, float(SCORE_MAX)), step=0.5,
-                                        key=f"skill_s_{s['id']}_{ts['skill_id']}_{sig}",
+                                    v = st.slider(
+                                        "得分", 0.0, maxp, pts,
+                                        step=(0.1 if maxp >= 1 else 0.01),
+                                        key=f"pt_{s['id']}_{d['id']}_{sid}_{sig}",
                                     )
                                 with c2:
                                     cm = st.text_area(
-                                        "评语", value=default_comment, height=70,
-                                        key=f"skill_c_{s['id']}_{ts['skill_id']}_{sig}",
+                                        "评语", value=(ev["comment"] if ev else ""),
+                                        height=70,
+                                        key=f"pc_{s['id']}_{d['id']}_{sid}_{sig}",
                                     )
-                                sk_scores[ts["skill_id"]] = sc
-                                sk_comments[ts["skill_id"]] = cm
-                            if st.form_submit_button("💾 保存技能点调整", use_container_width=True):
-                                evaluation.save_teacher_grading(s["id"], sk_scores, sk_comments)
-                                st.success("技能点得分与评语已保存")
-                                st.rerun()
+                                key = f"{d['id']}:{sid}"
+                                point_scores[key] = v
+                                point_comments[key] = cm
+                            st.caption(f"当前维度得分合计：{dim_total:g} / {d['max_score']:g} 分")
+                        st.caption("保存后技能点百分制得分 = 技能点得分 ÷ 技能点分值 × 100。")
+                        if st.form_submit_button("💾 保存评分（按技能点）", use_container_width=True):
+                            evaluation.save_skill_point_grading(
+                                s["id"], point_scores, point_comments, evaluator="teacher")
+                            st.success("教师评分已保存")
+                            st.rerun()
                 else:
                     with st.form(f"grade_form_{s['id']}"):
                         skill_scores = {}

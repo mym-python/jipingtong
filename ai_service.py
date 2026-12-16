@@ -153,6 +153,18 @@ def ai_grade_dimension(dimension: str, points: str, max_score: float,
         return {"score": 0, "comment": f"[AI 评分失败：{str(e)}]"}
 
 
+def ai_grade_skill(skill_name: str, dimension: str, points: str, max_points: float,
+                   work_content: str, file_name: str = "") -> dict:
+    """按技能点给分：该技能点在本评分维度内的分值为 max_points"""
+    return ai_grade_dimension(
+        dimension=f"{dimension}－技能点：{skill_name}",
+        points=points or "按该技能点在任务中的实际表现评分",
+        max_score=max_points,
+        work_content=work_content,
+        file_name=file_name,
+    )
+
+
 def _fallback_criteria(skill_name: str, skill_desc: str) -> str:
     """AI 不可用时的兜底评价标准模板"""
     return f"""【{skill_name}】评价标准（系统默认模板，请教师根据实际情况调整）
