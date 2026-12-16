@@ -1266,9 +1266,12 @@ def render_work_panel(tid, task):
                         dim_scores = {}
                         for d in dims:
                             existing = dim_eval_map.get(d["id"])
-                            default_score = existing["score"] if existing else 0.0
+                            default_score = float(existing["score"]) if existing else 0.0
                             default_comment = existing["comment"] if existing else ""
-                            tag = f"（{existing['evaluator']}评）" if existing else ""
+                            sig = (f"{existing['evaluator']}{existing['score']:g}"
+                                   if existing else "new")
+                            tag = (f"（{'AI' if existing['evaluator'] == 'ai' else '教师'}评）"
+                                   if existing else "")
                             st.markdown(
                                 f"**{d['name']}**（满分 {d['max_score']:g} 分）{tag}　"
                                 f"关联技能点：{'、'.join(d['skill_names']) or '—'}"
@@ -1280,20 +1283,53 @@ def render_work_panel(tid, task):
                             with c1:
                                 score = st.slider(
                                     "得分", 0.0, float(d["max_score"]),
-                                    min(float(default_score), float(d["max_score"])),
-                                    step=0.5, key=f"dim_score_{s['id']}_{d['id']}",
+                                    min(default_score, float(d["max_score"])),
+                                    step=0.5, key=f"dim_score_{s['id']}_{d['id']}_{sig}",
                                 )
                             with c2:
                                 comment = st.text_area(
                                     "评语", value=default_comment, height=80,
-                                    key=f"dim_comment_{s['id']}_{d['id']}",
+                                    key=f"dim_comment_{s['id']}_{d['id']}_{sig}",
                                 )
                             dim_scores[d["id"]] = (score, comment)
-                        st.caption("保存后按各维度得分率自动折算所关联技能点的百分制得分。")
+                        st.caption("保存后按各维度得分与评语折算所关联技能点的百分制得分。")
                         if st.form_submit_button("💾 保存教师评分", use_container_width=True):
                             evaluation.save_dimension_grading(s["id"], dim_scores)
                             st.success("教师评分已保存")
                             st.rerun()
+
+                    # 技能点明细：显示折算后的得分与评语，可逐个修改后保存
+                    if task_skills:
+                        st.markdown("**技能点得分与评语**")
+                        st.caption("默认按维度得分自动折算，可针对某个技能点直接修改后单独保存。")
+                        with st.form(f"skill_form_{s['id']}"):
+                            sk_scores, sk_comments = {}, {}
+                            for ts in task_skills:
+                                ev = eval_map.get(ts["skill_id"])
+                                default_score = float(ev["score"]) if ev else 0.0
+                                default_comment = ev["comment"] if ev else ""
+                                sig = (f"{ev['evaluator']}{ev['score']:g}" if ev else "new")
+                                tag = (f"（{'AI' if ev['evaluator'] == 'ai' else '教师'}评）"
+                                       if ev else "")
+                                st.markdown(f"**{ts['skill_name']}** {tag}")
+                                c1, c2 = st.columns([1, 3])
+                                with c1:
+                                    sc = st.slider(
+                                        "得分", float(SCORE_MIN), float(SCORE_MAX),
+                                        min(default_score, float(SCORE_MAX)), step=0.5,
+                                        key=f"skill_s_{s['id']}_{ts['skill_id']}_{sig}",
+                                    )
+                                with c2:
+                                    cm = st.text_area(
+                                        "评语", value=default_comment, height=70,
+                                        key=f"skill_c_{s['id']}_{ts['skill_id']}_{sig}",
+                                    )
+                                sk_scores[ts["skill_id"]] = sc
+                                sk_comments[ts["skill_id"]] = cm
+                            if st.form_submit_button("💾 保存技能点调整", use_container_width=True):
+                                evaluation.save_teacher_grading(s["id"], sk_scores, sk_comments)
+                                st.success("技能点得分与评语已保存")
+                                st.rerun()
                 else:
                     with st.form(f"grade_form_{s['id']}"):
                         skill_scores = {}
@@ -1303,7 +1339,10 @@ def render_work_panel(tid, task):
                             existing = eval_map.get(sid_skill)
                             default_score = existing["score"] if existing else 0.0
                             default_comment = existing["comment"] if existing else ""
-                            evaluator_tag = f"（{existing['evaluator']}评）" if existing else ""
+                            sig = (f"{existing['evaluator']}{existing['score']:g}"
+                                   if existing else "new")
+                            evaluator_tag = (f"（{'AI' if existing['evaluator'] == 'ai' else '教师'}评）"
+                                             if existing else "")
 
                             st.markdown(f"**{ts['skill_name']}** {evaluator_tag}")
                             if ts["criteria"]:
@@ -1314,13 +1353,13 @@ def render_work_panel(tid, task):
                                 score = st.slider(
                                     "评分", float(SCORE_MIN), float(SCORE_MAX),
                                     float(default_score),
-                                    key=f"score_{s['id']}_{sid_skill}",
+                                    key=f"score_{s['id']}_{sid_skill}_{sig}",
                                 )
                                 skill_scores[sid_skill] = score
                             with c2:
                                 comment = st.text_area(
                                     "评语", value=default_comment, height=80,
-                                    key=f"comment_{s['id']}_{sid_skill}",
+                                    key=f"comment_{s['id']}_{sid_skill}_{sig}",
                                 )
                                 skill_comments[sid_skill] = comment
 

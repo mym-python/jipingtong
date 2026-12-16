@@ -98,7 +98,11 @@ def _write_skill_evaluations(submission_id, evaluator):
             a["earned"] += s["score"] * w
             a["max"] += (s["max_score"] or 0) * w
             tag = f"×{w:g}" if abs(w - 1.0) > 1e-9 else ""
-            a["notes"].append(f"{d['name']}{s['score']:g}/{s['max_score']:g}{tag}")
+            note = f"{d['name']} {s['score']:g}/{s['max_score']:g}{tag}"
+            cm = (s.get("comment") or "").strip()
+            if cm:
+                note += f"：{cm[:80]}"
+            a["notes"].append(note)
 
     db.delete_evaluations_by_submission(submission_id)
     for sid, a in agg.items():
