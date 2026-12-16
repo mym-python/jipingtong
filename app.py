@@ -1601,7 +1601,6 @@ def render_teacher_quality():
             if not rows:
                 st.caption("该任务暂无已评价成绩，导出为空表。")
             if rows:
-            if rows:
                 st.caption(f"已汇总 {len(rows)} 名学生的成绩（优先综合分，其次作品分，再次观察分）")
                 preview = pd.DataFrame(rows)
                 preview.columns = ["姓名", "学号", "班级", "成绩"]
