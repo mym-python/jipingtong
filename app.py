@@ -1591,14 +1591,16 @@ def render_teacher_quality():
             task_options = {t["title"]: t["id"] for t in tasks}
             picked = st.selectbox("选择实操任务", list(task_options.keys()), key="quality_task_pick")
             rows = quality.collect_task_scores(task_options[picked])
+            st.download_button(
+                "⬇️ 导出该任务成绩（Excel）",
+                data=quality.rows_to_xlsx(rows, picked[:20]),
+                file_name=f"{picked}-成绩.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True, key="quality_task_export",
+            )
+            if not rows:
+                st.caption("该任务暂无已评价成绩，导出为空表。")
             if rows:
-                st.download_button(
-                    "⬇️ 导出该任务成绩（Excel）",
-                    data=quality.rows_to_xlsx(rows, picked[:20]),
-                    file_name=f"{picked}-成绩.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True, key="quality_task_export",
-                )
             if rows:
                 st.caption(f"已汇总 {len(rows)} 名学生的成绩（优先综合分，其次作品分，再次观察分）")
                 preview = pd.DataFrame(rows)
