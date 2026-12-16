@@ -20,9 +20,34 @@ def get_conn():
     return dbcompat.connect()
 
 
+# 表结构版本：新增表或字段时加 1，init_db 据此决定是否执行建表与迁移
+SCHEMA_VERSION = 4
+
+
+def _schema_current(conn):
+    """检查数据库表结构是否已是当前版本"""
+    try:
+        row = conn.execute("SELECT version FROM schema_meta WHERE id=1").fetchone()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    try:
+        return bool(row) and int(row[0]) >= SCHEMA_VERSION
+    except Exception:
+        return False
+
+
 def init_db():
-    """初始化数据库表结构"""
+    """初始化数据库表结构
+    已是最新版本时只做一次轻量查询直接返回，避免每次页面刷新都执行整套建表语句
+    """
     conn = get_conn()
+    if _schema_current(conn):
+        conn.close()
+        return
     c = conn.cursor()
 
     # 用户表
@@ -317,6 +342,11 @@ def init_db():
         )
         WHERE course_id IS NULL
     """)
+
+    # 4) 记录表结构版本，后续页面刷新只需一次轻量查询
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_meta (id INTEGER PRIMARY KEY, version INTEGER)")
+    conn.execute("DELETE FROM schema_meta")
+    conn.execute("INSERT INTO schema_meta(id, version) VALUES(1, ?)", (SCHEMA_VERSION,))
 
     conn.commit()
     conn.close()

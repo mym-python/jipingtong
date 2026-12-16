@@ -49,8 +49,14 @@ st.set_page_config(
 
 ui.inject_theme()
 
-# 初始化数据库
-db.init_db()
+# 初始化数据库（每个进程只执行一次，避免每次页面刷新都跑建表检查）
+@st.cache_resource(show_spinner=False)
+def _ensure_schema():
+    db.init_db()
+    return True
+
+
+_ensure_schema()
 
 # ===================== 会话状态 =====================
 if "user" not in st.session_state:
