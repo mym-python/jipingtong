@@ -701,7 +701,7 @@ def render_teacher_tasks():
                 if skills:
                     st.write(f"**关联技能点（{len(skills)}个）**：")
                     for s in skills:
-                        st.write(f"  - {s['skill_name']}（权重：{s['weight']}）")
+                        st.write(f"  - {s['skill_name']}（标准内 {s['weight']:g} 分）")
                 else:
                     st.warning("尚未关联技能点")
                 if st.button("作答情况 / 编辑任务", key=f"edit_{t['id']}"):
@@ -1011,37 +1011,58 @@ def render_teacher_task_detail():
                     "序号": i + 1,
                     "评分维度": d["name"],
                     "分值": d["max_score"],
-                    "关联技能点": "、".join(d["skill_names"]) or "未关联",
+                    "关联技能点（占比）": "、".join(
+                        f"{n}（{d['skill_weights'].get(sid, 1.0):g}，"
+                        f"{float(d['max_score']) * d['skill_weights'].get(sid, 1.0):g} 分）"
+                        for n, sid in zip(d["skill_names"], d["skill_ids"])) or "未关联",
                     "评分要点": (d["points"] or "")[:40] + ("…" if len(d["points"] or "") > 40 else ""),
                 } for i, d in enumerate(dims)]), use_container_width=True, hide_index=True)
-                st.caption(f"维度合计 {total_score:g} 分；技能点得分按所关联维度的得分率折算为百分制。")
+                st.caption(f"维度合计 {total_score:g} 分；占比决定技能点在本维度分得的分值，"
+                           f"掌握度按得分率折算为百分制。")
                 if abs(total_score - 100) > 0.01:
                     st.info("建议各维度分值合计为 100 分，便于与百分制成绩对照（不影响折算）。")
             else:
                 st.caption("尚未添加评分维度。请按维度录入分值、评分要点，并关联技能点。")
 
             # 逐条新增维度
-            with st.form(f"dim_add_{tid}"):
-                st.markdown("**新增评分维度**")
-                d1, d2 = st.columns([3, 1])
-                dim_name = d1.text_input("评分维度", placeholder="如：数据清洗与处理")
-                dim_max = d2.number_input("分值", min_value=1.0, max_value=100.0,
-                                          value=10.0, step=1.0)
-                dim_points = st.text_area("评分要点（可留空，保存后用 AI 生成）", height=110)
-                skill_opts = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
-                              for s in course_skills}
-                picked_names = st.multiselect("关联技能点（可多选）", list(skill_opts.keys()))
-                if st.form_submit_button("添加维度", type="primary"):
-                    if not dim_name.strip():
-                        st.error("请填写评分维度名称")
-                    elif not picked_names:
-                        st.error("请至少关联一个技能点")
-                    else:
-                        db.add_dimension(rubric["id"], dim_name, dim_max, dim_points,
-                                         [skill_opts[p] for p in picked_names])
-                        db.apply_rubric_to_task(tid, rubric["id"])
-                        st.session_state["task_detail_flash"] = f"已添加评分维度「{dim_name.strip()}」"
-                        st.rerun()
+            st.markdown("**新增评分维度**")
+            d1, d2 = st.columns([3, 1])
+            dim_name = d1.text_input("评分维度", placeholder="如：数据清洗与处理",
+                                     key=f"add_dim_name_{tid}")
+            dim_max = d2.number_input("分值", min_value=1.0, max_value=100.0,
+                                      value=10.0, step=1.0, key=f"add_dim_max_{tid}")
+            dim_points = st.text_area("评分要点（可留空，保存后用 AI 生成）", height=110,
+                                      key=f"add_dim_points_{tid}")
+            skill_opts = {f"{s['name']}（{s['category'] or '未分类'}）": s["id"]
+                          for s in course_skills}
+            picked_names = st.multiselect("关联技能点（可多选）", list(skill_opts.keys()),
+                                          key=f"add_dim_skills_{tid}")
+            add_weights = {}
+            if picked_names:
+                default_w = 1.0 if len(picked_names) == 1 else round(1 / len(picked_names), 2)
+                st.caption("设置各技能点在本维度中的权重占比：0.04 表示占该维度分值的 4%，"
+                           "同一维度内建议合计为 1.00")
+                for label in picked_names:
+                    sid = skill_opts[label]
+                    add_weights[sid] = st.number_input(
+                        f"{label.split('（')[0]} 占比", min_value=0.0, max_value=1.0,
+                        value=default_w, step=0.01, key=f"add_dim_w_{tid}_{sid}",
+                    )
+                total_w = sum(add_weights.values())
+                st.caption(f"当前占比合计 {total_w:.2f}"
+                           + ("（正常）" if abs(total_w - 1.0) < 1e-6
+                              else "，不足 1.00 的部分视为未分配到具体技能点"))
+            if st.button("添加维度", type="primary", key=f"add_dim_btn_{tid}"):
+                if not dim_name.strip():
+                    st.error("请填写评分维度名称")
+                elif not picked_names:
+                    st.error("请至少关联一个技能点")
+                else:
+                    db.add_dimension(rubric["id"], dim_name, dim_max, dim_points,
+                                     [skill_opts[p] for p in picked_names], add_weights)
+                    db.apply_rubric_to_task(tid, rubric["id"])
+                    st.session_state["task_detail_flash"] = f"已添加评分维度「{dim_name.strip()}」"
+                    st.rerun()
 
             # 编辑某个维度
             if dims:
@@ -1066,12 +1087,27 @@ def render_teacher_task_detail():
                     format_func=lambda x: name_by_id.get(x, str(x)),
                     key=f"dim_skills_{d['id']}",
                 )
+                w_inputs = {}
+                if picked:
+                    st.caption("技能点在本维度中的权重占比：0.04 表示占该维度分值的 4%，建议合计为 1.00")
+                    default_w = 1.0 if len(picked) == 1 else round(1 / len(picked), 2)
+                    for sid in picked:
+                        w_inputs[sid] = st.number_input(
+                            f"{name_by_id.get(sid, str(sid)).split('（')[0]} 占比",
+                            min_value=0.0, max_value=1.0,
+                            value=float(d["skill_weights"].get(sid, default_w)),
+                            step=0.01, key=f"dim_w_{d['id']}_{sid}",
+                        )
+                    total_w = sum(w_inputs.values())
+                    st.caption(f"当前占比合计 {total_w:.2f}"
+                               + ("" if abs(total_w - 1.0) < 1e-6 else "（建议调整为 1.00）"))
                 b1, b2, b3 = st.columns(3)
                 if b1.button("💾 保存修改", key=f"dim_save_{d['id']}"):
                     if not new_name.strip() or not picked:
                         st.error("维度名称与关联技能点不能为空")
                     else:
-                        db.update_dimension(d["id"], new_name, new_max, new_points, picked)
+                        db.update_dimension(d["id"], new_name, new_max, new_points,
+                                            picked, w_inputs)
                         db.apply_rubric_to_task(tid, rubric["id"])
                         st.session_state["task_detail_flash"] = f"评分维度「{new_name.strip()}」已保存"
                         st.rerun()
@@ -1082,7 +1118,8 @@ def render_teacher_task_detail():
                             [name_by_id.get(i, "") for i in picked],
                             task["title"], task["description"] or "",
                         )
-                    db.update_dimension(d["id"], new_name or d["name"], new_max, text, picked)
+                    db.update_dimension(d["id"], new_name or d["name"], new_max, text,
+                                        picked, w_inputs)
                     db.apply_rubric_to_task(tid, rubric["id"])
                     st.session_state["task_detail_flash"] = "评分要点已生成"
                     st.rerun()
@@ -1977,8 +2014,10 @@ def render_student_tasks():
                 total = sum(float(d["max_score"] or 0) for d in dims)
                 st.write(f"**评分标准**（{len(dims)} 个维度，合计 {total:g} 分）：")
                 for i, d in enumerate(dims):
-                    st.write(f"  - 维度{i + 1}　{d['name']}（{d['max_score']:g} 分）"
-                             f"｜技能点：{'、'.join(d['skill_names']) or '—'}")
+                    linked = "、".join(
+                        f"{n}（占比{d['skill_weights'].get(sid, 1.0):g}）"
+                        for n, sid in zip(d["skill_names"], d["skill_ids"])) or "—"
+                    st.write(f"  - 维度{i + 1}　{d['name']}（{d['max_score']:g} 分）｜技能点：{linked}")
                     if d["points"]:
                         with st.expander("查看评分要点", expanded=False):
                             st.text(d["points"])

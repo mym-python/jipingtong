@@ -216,12 +216,13 @@ def init_db():
             FOREIGN KEY (rubric_id) REFERENCES rubrics(id) ON DELETE CASCADE
         )
     """)
-    # 评分维度关联的技能点（一个维度可关联多个）
+    # 评分维度关联的技能点（一个维度可关联多个，weight 为该技能点在本维度中的占比）
     c.execute("""
         CREATE TABLE IF NOT EXISTS rubric_dimension_skills (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             dimension_id INTEGER NOT NULL,
             skill_id INTEGER NOT NULL,
+            weight REAL DEFAULT 1.0,
             FOREIGN KEY (dimension_id) REFERENCES rubric_dimensions(id) ON DELETE CASCADE,
             FOREIGN KEY (skill_id) REFERENCES skills(id)
         )
@@ -285,6 +286,7 @@ def init_db():
     _ensure_column(conn, "tasks", "course_id", "INTEGER")
     _ensure_column(conn, "tasks", "rubric_id", "INTEGER")
     _ensure_column(conn, "rubrics", "task_id", "INTEGER")
+    _ensure_column(conn, "rubric_dimension_skills", "weight", "REAL DEFAULT 1.0")
     _migrate_items_to_dimensions(conn)
 
     # ---------- 数据一致性修复（可重复执行） ----------
@@ -1005,14 +1007,17 @@ def apply_rubric_to_task(task_id, rubric_id):
 
     keep = set()
     text_map = {}
+    point_map = {}
     for d in dims:
         keep.update(d["skill_ids"])
         pts = (d["points"] or "").strip()
         label = f"【{d['name']}】{pts}" if pts else f"【{d['name']}】"
         for sid in d["skill_ids"]:
             text_map.setdefault(sid, []).append(label)
+            w = float(d["skill_weights"].get(sid, 1.0))
+            point_map[sid] = point_map.get(sid, 0.0) + float(d["max_score"]) * w
     for sid, texts in text_map.items():
-        add_task_skill(task_id, sid, "\n".join(texts), 1.0)
+        add_task_skill(task_id, sid, "\n".join(texts), round(point_map.get(sid, 0.0), 2))
 
     _sync_task_rubric(task_id, rubric_id, keep)
     return len(keep)
@@ -1043,8 +1048,8 @@ def _sync_task_rubric(task_id, rubric_id, keep):
 
 
 # ===================== 评分维度 =====================
-def add_dimension(rubric_id, name, max_score, points="", skill_ids=None):
-    """新增评分维度并关联一个或多个技能点"""
+def add_dimension(rubric_id, name, max_score, points="", skill_ids=None, skill_weights=None):
+    """新增评分维度并关联一个或多个技能点；skill_weights 为各技能点在本维度中的占比"""
     conn = get_conn()
     order = conn.execute(
         "SELECT COALESCE(MAX(sort_order),0)+1 FROM rubric_dimensions WHERE rubric_id=?",
@@ -1057,28 +1062,32 @@ def add_dimension(rubric_id, name, max_score, points="", skill_ids=None):
          datetime.now().isoformat())
     )
     did = cur.lastrowid
+    weights = skill_weights or {}
     for sid in (skill_ids or []):
         conn.execute(
-            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id) VALUES(?,?) "
-            "ON CONFLICT(dimension_id,skill_id) DO NOTHING", (did, sid)
+            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id,weight) VALUES(?,?,?) "
+            "ON CONFLICT(dimension_id,skill_id) DO UPDATE SET weight=excluded.weight",
+            (did, sid, float(weights.get(sid, 1.0)))
         )
     conn.commit()
     conn.close()
     return did
 
 
-def update_dimension(dim_id, name, max_score, points="", skill_ids=None):
-    """修改维度信息，并整体重置其关联技能点"""
+def update_dimension(dim_id, name, max_score, points="", skill_ids=None, skill_weights=None):
+    """修改维度信息，并整体重置其关联技能点及占比"""
     conn = get_conn()
     conn.execute(
         "UPDATE rubric_dimensions SET name=?, max_score=?, points=? WHERE id=?",
         (name.strip(), float(max_score), (points or "").strip(), dim_id)
     )
     conn.execute("DELETE FROM rubric_dimension_skills WHERE dimension_id=?", (dim_id,))
+    weights = skill_weights or {}
     for sid in (skill_ids or []):
         conn.execute(
-            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id) VALUES(?,?) "
-            "ON CONFLICT(dimension_id,skill_id) DO NOTHING", (dim_id, sid)
+            "INSERT INTO rubric_dimension_skills(dimension_id,skill_id,weight) VALUES(?,?,?) "
+            "ON CONFLICT(dimension_id,skill_id) DO UPDATE SET weight=excluded.weight",
+            (dim_id, sid, float(weights.get(sid, 1.0)))
         )
     conn.commit()
     conn.close()
@@ -1099,7 +1108,7 @@ def get_dimensions(rubric_id):
         (rubric_id,)
     ).fetchall()
     links = conn.execute(
-        "SELECT ds.dimension_id, ds.skill_id, s.name AS skill_name "
+        "SELECT ds.dimension_id, ds.skill_id, ds.weight, s.name AS skill_name "
         "FROM rubric_dimension_skills ds JOIN skills s ON ds.skill_id = s.id "
         "WHERE ds.dimension_id IN (SELECT id FROM rubric_dimensions WHERE rubric_id=?) "
         "ORDER BY ds.id", (rubric_id,)
@@ -1114,6 +1123,7 @@ def get_dimensions(rubric_id):
         items = by_dim.get(r["id"], [])
         d["skill_ids"] = [i["skill_id"] for i in items]
         d["skill_names"] = [i["skill_name"] for i in items]
+        d["skill_weights"] = {i["skill_id"]: float(i["weight"] or 1.0) for i in items}
         out.append(d)
     return out
 

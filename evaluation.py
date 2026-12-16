@@ -90,11 +90,12 @@ def _write_skill_evaluations(submission_id, evaluator):
         d = dims.get(s["dimension_id"])
         if not d:
             continue
-        for sid in d["skill_ids"]:
+        for sid, w in d["skill_weights"].items():
             a = agg.setdefault(sid, {"earned": 0.0, "max": 0.0, "notes": []})
-            a["earned"] += s["score"]
-            a["max"] += s["max_score"] or 0
-            a["notes"].append(f"{d['name']}{s['score']:g}/{s['max_score']:g}")
+            a["earned"] += s["score"] * w
+            a["max"] += (s["max_score"] or 0) * w
+            tag = f"×{w:g}" if abs(w - 1.0) > 1e-9 else ""
+            a["notes"].append(f"{d['name']}{s['score']:g}/{s['max_score']:g}{tag}")
 
     db.delete_evaluations_by_submission(submission_id)
     for sid, a in agg.items():
