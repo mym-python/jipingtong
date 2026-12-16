@@ -1051,7 +1051,7 @@ def render_teacher_task_detail():
                 total_w = sum(add_weights.values())
                 st.caption(f"当前占比合计 {total_w:.2f}"
                            + ("（正常）" if abs(total_w - 1.0) < 1e-6
-                              else "，不足 1.00 的部分视为未分配到具体技能点"))
+                              else "（建议合计为 1.00，系统按相对占比折算）"))
             if st.button("添加维度", type="primary", key=f"add_dim_btn_{tid}"):
                 if not dim_name.strip():
                     st.error("请填写评分维度名称")
@@ -1100,7 +1100,8 @@ def render_teacher_task_detail():
                         )
                     total_w = sum(w_inputs.values())
                     st.caption(f"当前占比合计 {total_w:.2f}"
-                               + ("" if abs(total_w - 1.0) < 1e-6 else "（建议调整为 1.00）"))
+                               + ("" if abs(total_w - 1.0) < 1e-6
+                                  else "（建议合计为 1.00，系统按相对占比折算）"))
                 b1, b2, b3 = st.columns(3)
                 if b1.button("💾 保存修改", key=f"dim_save_{d['id']}"):
                     if not new_name.strip() or not picked:
